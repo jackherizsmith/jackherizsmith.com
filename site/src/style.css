@@ -3,6 +3,7 @@
   --canvas:#f0f2f5; --select:#0d99ff; --jack:#12b76a; --guide:#f24822;
   --sticky-yellow:#fef3a8; --sticky-mint:#c9f2dd;
 }
+@view-transition{navigation:auto}
 *{margin:0;padding:0;box-sizing:border-box}
 html,body{height:100%}
 body{
@@ -30,6 +31,12 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;touch-
 .tool.on{background:var(--select);color:#fff}
 .tool:disabled{opacity:.35;pointer-events:none}
 .tool svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.hate{
+  border:1px solid #c9cdd3;border-radius:6px;padding:5px 11px;background:#fff;color:var(--ink);
+  font-weight:600;text-decoration:none;margin-right:6px;transition:border-color .15s,background .15s;
+}
+.hate:hover{border-color:var(--ink-2);background:#f7f8fa}
+#artboard h1{view-transition-name:name}
 .presence{display:flex;margin-right:2px}
 .presence i,.presence button{
   width:26px;height:26px;border-radius:50%;border:2px solid #fff;display:grid;place-items:center;
