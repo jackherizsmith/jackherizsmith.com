@@ -55,6 +55,10 @@ cd - && ./install.sh
 
 The pipeline reads its token from the login Keychain (`reading-pipeline-token`). Logs go to `~/Library/Logs/reading-pipeline.log`. To stop it: `launchctl bootout gui/$(id -u)/com.jackherizsmith.reading`.
 
+## Sharing one document
+
+**Share** on a document's page creates a link (`/s/<token>`, 24 random characters) that opens just that document and its audio without signing in, with an optional 7- or 30-day expiry. Links are listed under *Shared links* on the library page, where they can be copied or revoked; deleting a document revokes its links. Share pages reuse `reader.html`/`reader.js` in a read-only mode, keep the listener's place in their own browser only, and are sent with `X-Robots-Tag: noindex` and `Referrer-Policy: no-referrer`. Links live in `shares.json` in the bucket. The page scripts and styles are served without signing in so share pages work; they hold no secrets.
+
 ## The Worker
 
 `src/index.ts` serves everything from one R2 bucket (`jackherizsmith-reading`): `library.json` (the documents), `progress.json` (site player positions), `docs/<id>/…` (originals and audio) and `inbox/…`.
@@ -64,6 +68,7 @@ The pipeline reads its token from the login Keychain (`reading-pipeline-token`).
 | `/`, `/d/<id>`, `/files/…`, `/api/…` | signed-in browser (cookie from `/login`, `SITE_PASSWORD`) |
 | `/feed/<FEED_TOKEN>.xml` and its audio and chapters | podcast apps |
 | `/api/pipeline/…` | the Mac (`Authorization: Bearer <PIPELINE_TOKEN>`) |
+| `/s/<token>` and its `/data`, `/audio`, `/original` | anyone with a share link |
 
 The three secrets live in the Keychain under `reading-site-password`, `reading-feed-token` and `reading-pipeline-token`. To change one, update the Keychain item and run `security find-generic-password -s <item> -w | npx wrangler secret put <NAME>`. Changing `FEED_TOKEN` means following the feed again in your podcast app.
 

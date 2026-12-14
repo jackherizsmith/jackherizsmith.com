@@ -1,4 +1,7 @@
-const id = decodeURIComponent(location.pathname.split("/").pop());
+const shareToken = location.pathname.match(/^\/s\/([A-Za-z0-9]+)$/)?.[1];
+const isShared = !!shareToken;
+const id = isShared ? null : decodeURIComponent(location.pathname.split("/").pop());
+const fileBase = isShared ? `/s/${shareToken}` : `/files/${encodeURIComponent(id)}`;
 const original = document.getElementById("original");
 const notice = document.getElementById("notice");
 const audio = document.getElementById("audio");
@@ -19,19 +22,29 @@ function clock(seconds) {
   return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
 }
 
-const res = await fetch("/api/library", { cache: "no-store" });
-if (res.status === 401) location.assign(`/login?next=${encodeURIComponent(location.pathname)}`);
-const library = await res.json();
-const doc = library.docs.find((d) => d.id === id);
-
-if (!doc) {
-  original.innerHTML = `<p class="empty">This document isn't in the library any more.</p>`;
+let doc = null;
+let library = null;
+if (isShared) {
+  document.getElementById("back").hidden = true;
+  document.getElementById("share").hidden = true;
+  const res = await fetch(`${fileBase}/data`, { cache: "no-store" });
+  if (res.ok) doc = await res.json();
+  else original.innerHTML = `<p class="empty">${esc(await res.text())}</p>`;
 } else {
+  const res = await fetch("/api/library", { cache: "no-store" });
+  if (res.status === 401) location.assign(`/login?next=${encodeURIComponent(location.pathname)}`);
+  library = await res.json();
+  doc = library.docs.find((d) => d.id === id);
+  if (!doc) original.innerHTML = `<p class="empty">This document isn't in the library any more.</p>`;
+  else setUpSharing(doc, library);
+}
+
+if (doc) {
   document.title = doc.title;
   document.getElementById("title").textContent = doc.title;
   const dlOriginal = document.getElementById("dl-original");
-  dlOriginal.href = `/files/${encodeURIComponent(id)}/original?download`;
-  if (doc.status === "processing") notice.innerHTML = `<div class="notice">The audio is being made on the Mac. This page will pick it up when you next open it.</div>`;
+  dlOriginal.href = `${fileBase}/original?download`;
+  if (doc.status === "processing" && !isShared) notice.innerHTML = `<div class="notice">The audio is being made on the Mac. This page will pick it up when you next open it.</div>`;
   if (doc.status === "failed") notice.innerHTML = `<div class="notice failed">No audio for this one: ${esc(doc.error)}</div>`;
   if (doc.sourceUrl) {
     const live = document.getElementById("live");
@@ -39,7 +52,7 @@ if (!doc) {
     live.hidden = false;
   }
   if (!doc.originalKey) dlOriginal.hidden = true;
-  if (doc.status === "ready") setUpPlayer(doc, library.progress[id]);
+  if (doc.status === "ready") setUpPlayer(doc, library?.progress[doc.id]);
   renderOriginal(doc).catch((e) => {
     console.error(e);
     original.innerHTML = `<div class="notice failed">Couldn't display this file here. <a href="${dlOriginal.href}">Download it</a> instead.</div>`;
@@ -47,7 +60,7 @@ if (!doc) {
 }
 
 async function renderOriginal(doc) {
-  const src = `/files/${encodeURIComponent(doc.id)}/original`;
+  const src = `${fileBase}/original`;
   if (!doc.originalKey) return;
   if (doc.kind === "html" || doc.kind === "htm") return renderPage(src);
   if (doc.kind === "pdf") return renderPdf(src);
@@ -139,18 +152,18 @@ function setUpPlayer(doc, saved) {
   player.hidden = false;
   const dlAudio = document.getElementById("dl-audio");
   dlAudio.hidden = false;
-  dlAudio.href = `/files/${encodeURIComponent(doc.id)}/audio?download`;
+  dlAudio.href = `${fileBase}/audio?download`;
 
   const chapters = doc.chapters ?? [];
   chapterSelect.innerHTML = chapters.map((c, i) => `<option value="${i}">${esc(c.title)}</option>`).join("");
   chapterSelect.hidden = chapters.length < 2;
 
-  const localKey = `progress:${doc.id}`;
+  const localKey = isShared ? `progress:shared:${shareToken}` : `progress:${doc.id}`;
   const local = JSON.parse(localStorage.getItem(localKey) || "null");
   const start = [saved, local].filter(Boolean).sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""))[0];
   let resumeAt = start && !start.finishedAt && start.position < (doc.duration || Infinity) - 15 ? start.position : 0;
 
-  audio.src = `/files/${encodeURIComponent(doc.id)}/audio`;
+  audio.src = `${fileBase}/audio`;
   audio.addEventListener("loadedmetadata", () => {
     if (resumeAt) audio.currentTime = resumeAt;
     resumeAt = 0;
@@ -265,6 +278,7 @@ function setUpPlayer(doc, saved) {
     const record = { position, duration, updatedAt: new Date().toISOString(), finishedAt: isFinished ? new Date().toISOString() : null };
     localStorage.setItem(localKey, JSON.stringify(record));
     lastSaved = Date.now();
+    if (isShared) return;
     try {
       await fetch(`/api/progress/${encodeURIComponent(doc.id)}`, {
         method: "PUT",
@@ -288,5 +302,53 @@ function setUpPlayer(doc, saved) {
       playBtn.click();
     } else if (e.key === "ArrowLeft") jumpTo(audio.currentTime - 15);
     else if (e.key === "ArrowRight") jumpTo(audio.currentTime + 30);
+  });
+}
+
+function setUpSharing(doc, library) {
+  const dialog = document.getElementById("share-dialog");
+  const list = document.getElementById("share-list");
+  let shares = library.shares.filter((s) => s.docId === doc.id);
+
+  const describe = (s) =>
+    s.isExpired ? "expired" : s.expiresAt ? `until ${new Date(s.expiresAt).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}` : "no expiry";
+  function renderList() {
+    list.innerHTML = shares.length
+      ? shares
+          .map(
+            (s) => `<li><input type="text" readonly value="${esc(s.url)}"><span class="share-meta">${describe(s)}</span>
+              <button data-copy="${esc(s.url)}">Copy</button><button class="quiet danger" data-revoke="${esc(s.token)}">Revoke</button></li>`,
+          )
+          .join("")
+      : `<li class="share-meta">No links yet.</li>`;
+  }
+
+  document.getElementById("share").onclick = () => {
+    renderList();
+    dialog.showModal();
+  };
+  document.getElementById("close-share").onclick = () => dialog.close();
+  document.getElementById("create-share").onclick = async () => {
+    const days = Number(document.getElementById("share-expiry").value) || null;
+    const res = await fetch("/api/shares", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ docId: doc.id, days }) });
+    if (!res.ok) return alert(await res.text());
+    const created = await res.json();
+    shares = [{ ...created, isExpired: false }, ...shares];
+    renderList();
+    navigator.clipboard?.writeText(created.url).catch(() => {});
+  };
+  list.addEventListener("click", async (e) => {
+    const copy = e.target.closest("[data-copy]");
+    if (copy) {
+      await navigator.clipboard.writeText(copy.dataset.copy);
+      copy.textContent = "Copied";
+      setTimeout(() => (copy.textContent = "Copy"), 1500);
+    }
+    const revoke = e.target.closest("[data-revoke]");
+    if (revoke && confirm("Revoke this link? Anyone using it will lose access.")) {
+      await fetch(`/api/shares/${revoke.dataset.revoke}`, { method: "DELETE" });
+      shares = shares.filter((s) => s.token !== revoke.dataset.revoke);
+      renderList();
+    }
   });
 }

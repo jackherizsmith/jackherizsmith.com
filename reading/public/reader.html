@@ -11,8 +11,9 @@
 </head>
 <body>
   <header class="topbar">
-    <a class="button quiet" href="/" aria-label="Back to library">←</a>
+    <a class="button quiet" href="/" id="back" aria-label="Back to library">←</a>
     <div class="doc-title" id="title"></div>
+    <button id="share">Share</button>
     <a class="button" id="live" target="_blank" rel="noopener" hidden>Live page</a>
     <a class="button hide-small" id="dl-original">Original</a>
     <a class="button hide-small" id="dl-audio" hidden>MP3</a>
@@ -37,6 +38,21 @@
     </div>
     <audio id="audio" preload="metadata"></audio>
   </div>
+
+  <dialog id="share-dialog">
+    <h2>Share this document</h2>
+    <p>Anyone with a link can read this one document and listen to its audio, without signing in. They can't see anything else in your library. Only share things that are yours to share.</p>
+    <div class="row">
+      <select id="share-expiry" aria-label="Expiry">
+        <option value="7">Expires in 7 days</option>
+        <option value="30" selected>Expires in 30 days</option>
+        <option value="">Never expires</option>
+      </select>
+      <button class="primary" id="create-share">Create link</button>
+    </div>
+    <ul class="share-list" id="share-list"></ul>
+    <div class="row" style="justify-content:flex-end"><button class="quiet" id="close-share">Close</button></div>
+  </dialog>
 
   <script type="module" src="/reader.js"></script>
 </body>

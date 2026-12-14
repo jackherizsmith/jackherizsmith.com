@@ -27,10 +27,15 @@ type Doc = {
   renderedAt?: string;
 };
 
+type Share = { docId: string; createdAt: string; expiresAt: string | null };
+type Shares = Record<string, Share>;
+
 type Progress = Record<string, { position: number; duration: number; updatedAt: string; finishedAt?: string | null }>;
 
 const LIBRARY_KEY = "library.json";
 const PROGRESS_KEY = "progress.json";
+const SHARES_KEY = "shares.json";
+const SHARE_HEADERS = { "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer" };
 const COOKIE = "reading_session";
 const YEAR = 60 * 60 * 24 * 365;
 
@@ -70,9 +75,12 @@ async function route(request: Request, env: Env): Promise<Response> {
     return rss(env, url.origin);
   }
 
-  if (path === "/cover.png" || path === "/favicon.svg" || path === "/manifest.webmanifest" || path === "/app.css") {
+  if (path === "/cover.png" || path === "/favicon.svg" || path === "/manifest.webmanifest" || path.startsWith("/vendor/") || /^\/[\w-]+\.(js|css)$/.test(path)) {
     return env.ASSETS.fetch(request);
   }
+
+  const shared = path.match(/^\/s\/([A-Za-z0-9]+)(?:\/(data|audio|original))?$/);
+  if (shared) return serveShare(request, env, url, shared[1], shared[2]);
 
   if (path === "/capture" && method === "POST") return capture(request, env, url);
 
@@ -99,6 +107,15 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   if (path === "/api/upload" && method === "POST") return upload(request, env);
   if (path === "/api/link" && method === "POST") return addLink(request, env);
+  if (path === "/api/shares" && method === "POST") return createShare(request, env, url.origin);
+  const shareMatch = path.match(/^\/api\/shares\/([A-Za-z0-9]+)$/);
+  if (shareMatch && method === "DELETE") {
+    await updateJson<Shares>(env, SHARES_KEY, {}, (all) => {
+      const { [shareMatch[1]]: _revoked, ...rest } = all;
+      return rest;
+    });
+    return Response.json({ ok: true });
+  }
 
   const docMatch = path.match(/^\/api\/docs\/([^/]+)$/);
   if (docMatch && method === "DELETE") return deleteDoc(env, docMatch[1]);
@@ -116,8 +133,6 @@ async function route(request: Request, env: Env): Promise<Response> {
     const doc = await findDoc(env, file[1]);
     return serveObject(request, env, doc.originalKey, url.searchParams.has("download") ? doc.fileName : undefined);
   }
-
-  if (path.startsWith("/vendor/") || path.endsWith(".js") || path.endsWith(".css")) return env.ASSETS.fetch(request);
 
   return new Response("Not found", { status: 404 });
 }
@@ -196,11 +211,12 @@ async function findDoc(env: Env, id: string): Promise<Doc> {
 }
 
 async function libraryResponse(env: Env, origin: string): Promise<Response> {
-  const [docs, progress, inbox, capture] = await Promise.all([
+  const [docs, progress, inbox, capture, shares] = await Promise.all([
     loadDocs(env),
     readJson<Progress>(env, PROGRESS_KEY, {}).then((r) => r.value),
     env.BUCKET.list({ prefix: "inbox/", include: ["customMetadata"] }),
     captureToken(env),
+    readJson<Shares>(env, SHARES_KEY, {}).then((r) => r.value),
   ]);
   return Response.json(
     {
@@ -209,6 +225,9 @@ async function libraryResponse(env: Env, origin: string): Promise<Response> {
       inbox: inbox.objects.map((o) => ({ key: o.key.slice("inbox/".length), fileName: o.customMetadata?.fileName ?? o.key, uploadedAt: o.uploaded })),
       feedUrl: `${origin}/feed/${env.FEED_TOKEN}.xml`,
       captureUrl: `${origin}/capture?t=${capture}`,
+      shares: Object.entries(shares)
+        .filter(([, s]) => docs.some((d) => d.id === s.docId))
+        .map(([token, s]) => ({ token, ...s, url: `${origin}/s/${token}`, isExpired: isExpired(s) })),
     },
     { headers: { "Cache-Control": "no-store" } },
   );
@@ -286,6 +305,7 @@ async function deleteDoc(env: Env, id: string): Promise<Response> {
     const { [id]: _removed, ...rest } = all;
     return rest;
   });
+  await updateJson<Shares>(env, SHARES_KEY, {}, (all) => Object.fromEntries(Object.entries(all).filter(([, s]) => s.docId !== id)));
   return Response.json({ ok: true });
 }
 
@@ -297,6 +317,57 @@ async function renameDoc(request: Request, env: Env, id: string): Promise<Respon
     docs: lib.docs.map((d) => (d.id === id ? { ...d, title: clean } : d)),
   }));
   return Response.json({ ok: true });
+}
+
+// ---------- share links ----------
+
+function isExpired(share: Share): boolean {
+  return !!share.expiresAt && new Date(share.expiresAt).getTime() < Date.now();
+}
+
+function randomToken(length = 24): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  return [...bytes].map((b) => alphabet[b % alphabet.length]).join("");
+}
+
+async function createShare(request: Request, env: Env, origin: string): Promise<Response> {
+  const { docId, days } = (await request.json()) as { docId?: string; days?: number | null };
+  const doc = await findDoc(env, String(docId ?? ""));
+  const token = randomToken();
+  const share: Share = {
+    docId: doc.id,
+    createdAt: new Date().toISOString(),
+    expiresAt: days ? new Date(Date.now() + Number(days) * 86_400_000).toISOString() : null,
+  };
+  await updateJson<Shares>(env, SHARES_KEY, {}, (all) => ({ ...all, [token]: share }));
+  return Response.json({ token, ...share, url: `${origin}/s/${token}` });
+}
+
+async function serveShare(request: Request, env: Env, url: URL, token: string, part?: string): Promise<Response> {
+  const share = (await readJson<Shares>(env, SHARES_KEY, {})).value[token];
+  const doc = share && (await loadDocs(env)).find((d) => d.id === share.docId);
+  if (!share || !doc) return new Response("This link doesn't exist or has been revoked.", { status: 404, headers: SHARE_HEADERS });
+  if (isExpired(share)) return new Response("This link has expired.", { status: 410, headers: SHARE_HEADERS });
+
+  let response: Response;
+  if (!part) {
+    response = await env.ASSETS.fetch(new Request(new URL("/reader", url), request));
+  } else if (part === "data") {
+    const { id, title, kind, status, duration, chapters, sourceUrl, fileName, originalKey, audioKey } = doc;
+    response = Response.json(
+      { id, title, kind, status: audioKey ? "ready" : status, duration, chapters, sourceUrl, fileName, originalKey: originalKey ? "shared" : "", expiresAt: share.expiresAt },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  } else if (part === "audio") {
+    response = await serveAudio(request, env, doc.id, url.searchParams.has("download"));
+  } else {
+    if (!doc.originalKey) return new Response("Not found", { status: 404, headers: SHARE_HEADERS });
+    response = await serveObject(request, env, doc.originalKey, url.searchParams.has("download") ? doc.fileName : undefined);
+  }
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(SHARE_HEADERS)) headers.set(k, v);
+  return new Response(response.body, { status: response.status, headers });
 }
 
 // ---------- serving files ----------

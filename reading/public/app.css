@@ -145,6 +145,19 @@ dialog::backdrop { background: rgb(0 0 0 / 0.35); }
 dialog h2 { font-family: var(--serif); font-weight: 400; margin: 0 0 8px; font-size: 26px; }
 dialog p { color: var(--muted); font-size: 14px; margin: 0 0 16px; }
 dialog .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+dialog select {
+  font: inherit;
+  font-size: 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 7px 12px;
+  background: var(--sheet);
+  color: var(--ink);
+}
+.share-list { list-style: none; margin: 8px 0 12px; padding: 0; display: grid; gap: 10px; }
+.share-list li { display: grid; grid-template-columns: 1fr auto auto; gap: 6px 8px; align-items: center; }
+.share-list li input { grid-column: 1 / -1; }
+.share-meta { font-size: 13px; color: var(--muted); }
 dialog input[type="text"] {
   width: 100%;
   font: 13px ui-monospace, monospace;

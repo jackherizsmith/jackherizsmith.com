@@ -60,7 +60,16 @@ function render() {
       <div class="side"><button class="quiet" data-delete="${esc(d.id)}" aria-label="Delete">Delete</button></div>
     </li>`;
   });
-  list.innerHTML = `<div class="section-label">Library</div><ul class="docs">${rows.join("")}</ul>`;
+  const shareRows = (state.shares ?? []).map((sh) => {
+    const doc = docs.find((d) => d.id === sh.docId);
+    const when = sh.isExpired ? "Expired" : sh.expiresAt ? `Until ${dateLabel(sh.expiresAt)}` : "No expiry";
+    return `<li class="doc"><a class="title" href="/d/${encodeURIComponent(sh.docId)}">${esc(doc?.title)}</a>
+      <div class="meta"><span>${when} · created ${dateLabel(sh.createdAt)}</span></div>
+      <div class="side"><button class="quiet" data-copy-share="${esc(sh.url)}">Copy</button><button class="quiet danger" data-revoke="${esc(sh.token)}">Revoke</button></div></li>`;
+  });
+  list.innerHTML = `<div class="section-label">Library</div><ul class="docs">${rows.join("")}</ul>${
+    shareRows.length ? `<div class="section-label">Shared links</div><ul class="docs">${shareRows.join("")}</ul>` : ""
+  }`;
 }
 
 document.addEventListener("click", async (e) => {
@@ -69,6 +78,18 @@ document.addEventListener("click", async (e) => {
     const doc = state.docs.find((d) => d.id === del.dataset.delete);
     if (!confirm(`Delete "${doc.title}" and its audio?`)) return;
     await fetch(`/api/docs/${encodeURIComponent(doc.id)}`, { method: "DELETE" });
+    return load();
+  }
+  const copyShare = e.target.closest("[data-copy-share]");
+  if (copyShare) {
+    await navigator.clipboard.writeText(copyShare.dataset.copyShare);
+    copyShare.textContent = "Copied";
+    return setTimeout(() => (copyShare.textContent = "Copy"), 1500);
+  }
+  const revoke = e.target.closest("[data-revoke]");
+  if (revoke) {
+    if (!confirm("Revoke this link? Anyone using it will lose access.")) return;
+    await fetch(`/api/shares/${revoke.dataset.revoke}`, { method: "DELETE" });
     return load();
   }
   const cancel = e.target.closest("[data-cancel]");
