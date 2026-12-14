@@ -76,6 +76,8 @@ class Api:
         self.s.delete(self._url("object"), params={"key": key}, timeout=30).raise_for_status()
 
     def upload(self, key, path, content_type):
+        # A render can leave the pooled connection idle for hours; the server drops it and a POST on it isn't retried.
+        self.s.close()
         size = path.stat().st_size
         headers = {"Content-Type": content_type}
         if size <= PART_SIZE:
@@ -97,6 +99,9 @@ class Api:
 
     def upsert(self, doc):
         self.s.post(self._url("doc"), json=doc, timeout=30).raise_for_status()
+
+    def progress(self, doc_id, fraction, seconds_left):
+        self.s.post(self._url("progress"), json={"id": doc_id, "fraction": fraction, "secondsLeft": seconds_left}, timeout=10).raise_for_status()
 
 
 # ---------- text extraction ----------
@@ -392,7 +397,7 @@ def _speak(args):
     return samples.astype(np.float32)
 
 
-def render_audio(chapters, out_path, title, voice=VOICE, lang=LANG, speed=SPEED):
+def render_audio(chapters, out_path, title, report=None, voice=VOICE, lang=LANG, speed=SPEED):
     import lameenc
 
     segments = []
@@ -413,10 +418,12 @@ def render_audio(chapters, out_path, title, voice=VOICE, lang=LANG, speed=SPEED)
     pause_chapter = np.zeros(int(SAMPLE_RATE * 1.0), dtype=np.int16)
     starts = {}
     total = 0
-    t0 = time.time()
+    chars_total = sum(len(text) for _, _, text in segments)
+    chars_done = 0
+    t0 = last_report = time.time()
     with open(out_path, "wb") as f, ProcessPoolExecutor(WORKERS, initializer=_init_worker) as pool:
         results = pool.map(_speak, [(text, voice, lang, speed) for _, _, text in segments], chunksize=1)
-        for n, ((ci, ends_paragraph, _), samples) in enumerate(zip(segments, results), 1):
+        for n, ((ci, ends_paragraph, text), samples) in enumerate(zip(segments, results), 1):
             if ci not in starts:
                 if total:
                     f.write(encoder.encode(pause_chapter.tobytes()))
@@ -427,6 +434,12 @@ def render_audio(chapters, out_path, title, voice=VOICE, lang=LANG, speed=SPEED)
             pause = pause_para if ends_paragraph else pause_sentence
             f.write(encoder.encode(pause.tobytes()))
             total += len(pcm) + len(pause)
+            chars_done += len(text)
+            if report and (time.time() - last_report >= 10 or n == len(segments)):
+                last_report = time.time()
+                fraction = chars_done / chars_total
+                elapsed = last_report - t0
+                report(fraction, round(elapsed * (1 - fraction) / fraction) if fraction >= 0.02 else None)
             if n % 25 == 0 or n == len(segments):
                 done = total / SAMPLE_RATE
                 log(f"  {n}/{len(segments)} segments, {done / 60:.1f} min audio, {done / max(time.time() - t0, 1):.1f}x realtime")
@@ -563,8 +576,35 @@ def render(api, doc_id):
         doc.update(status="processing", error=None)
         api.upsert(doc)
 
+    def report(fraction, seconds_left):
+        try:
+            api.progress(doc_id, fraction, seconds_left)
+        except requests.RequestException as e:
+            log(f"  couldn't report progress: {e}")
+
     audio = folder / "audio.mp3"
-    duration, marks = render_audio(chapters, audio, doc["title"])
+    duration, marks = render_audio(chapters, audio, doc["title"], report)
+    upload_audio(api, folder, doc, duration, marks, words)
+
+
+def publish(api, doc_id):
+    from mutagen.id3 import ID3
+    from mutagen.mp3 import MP3
+
+    folder = LIBRARY / doc_id
+    doc = json.loads((folder / "doc.json").read_text())
+    chapters = parse_script((folder / "text.md").read_text())
+    words = sum(len(p.split()) for ch in chapters for p in ch["paragraphs"])
+    audio = folder / "audio.mp3"
+    frames = sorted(ID3(audio).getall("CHAP"), key=lambda f: f.start_time)
+    marks = [{"title": f.sub_frames["TIT2"].text[0], "start": round(f.start_time / 1000, 2)} for f in frames]
+    log(f"{doc['title']}: uploading the existing audio")
+    upload_audio(api, folder, doc, MP3(audio).info.length, marks, words)
+
+
+def upload_audio(api, folder, doc, duration, marks, words):
+    doc_id = doc["id"]
+    audio = folder / "audio.mp3"
     version = secrets.token_hex(3)
     doc.update(
         status="ready",
@@ -600,8 +640,46 @@ def sync(api):
         process_inbox_item(api, obj)
 
 
+def retry(api, doc_id):
+    from mutagen.id3 import ID3, ID3NoHeaderError
+
+    folder = LIBRARY / doc_id
+    if not (folder / "doc.json").exists():
+        raise ValueError("this Mac has no copy of the document; delete it and add it again")
+    doc = json.loads((folder / "doc.json").read_text())
+    if doc["status"] == "ready":
+        log(f"{doc['title']}: already ready, nothing to retry")
+        api.upsert(doc)
+        return
+    audio, script = folder / "audio.mp3", folder / "text.md"
+    try:
+        is_audio_complete = script.exists() and audio.stat().st_mtime > script.stat().st_mtime and bool(ID3(audio).getall("CHAP"))
+    except (FileNotFoundError, ID3NoHeaderError):
+        is_audio_complete = False
+    try:
+        if is_audio_complete:
+            publish(api, doc_id)
+        elif script.exists():
+            log(f"{doc['title']}: rendering again")
+            render(api, doc_id)
+        else:
+            refresh(api, doc_id)
+    except Exception as e:
+        doc.update(status="failed", error=str(e))
+        (folder / "doc.json").write_text(json.dumps(doc, indent=2))
+        api.upsert(doc)
+        raise
+
+
 def process_inbox_item(api, obj):
     key = obj["key"]
+    if obj.get("retry"):
+        api.delete(key)
+        try:
+            retry(api, obj["retry"])
+        except Exception as e:
+            log(f"retry failed: {obj['retry']}: {e}")
+        return
     name = obj.get("fileName") or key.rsplit("/", 1)[-1]
     url = obj.get("url")
     listed = []
@@ -644,6 +722,8 @@ def main():
     rend.add_argument("id")
     ref = sub.add_parser("refresh", help="extract the text again from the original (losing edits to text.md), then re-render")
     ref.add_argument("id")
+    pub = sub.add_parser("publish", help="upload ~/Reading/library/<id>/audio.mp3 as it is, after a render whose upload failed")
+    pub.add_argument("id")
     sub.add_parser("list", help="list local documents")
     args = parser.parse_args()
 
@@ -676,6 +756,8 @@ def main():
             render(api, args.id)
         elif args.cmd == "refresh":
             refresh(api, args.id)
+        elif args.cmd == "publish":
+            publish(api, args.id)
 
 
 if __name__ == "__main__":

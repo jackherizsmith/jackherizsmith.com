@@ -10,6 +10,26 @@ function minutes(seconds) {
   return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`;
 }
 
+function liveRendering(d) {
+  const r = d.rendering;
+  return r && Date.now() - new Date(r.updatedAt).getTime() < 120000 ? r : null;
+}
+
+function stalledSince(d) {
+  if (d.status !== "processing" || liveRendering(d)) return null;
+  const lastHeard = new Date(d.rendering?.updatedAt ?? d.addedAt);
+  return Date.now() - lastHeard.getTime() > (d.rendering ? 120000 : 900000) ? lastHeard : null;
+}
+
+function renderingLabel(r) {
+  if (r.fraction >= 1) return "Uploading audio";
+  const left = r.etaAt ? (new Date(r.etaAt).getTime() - Date.now()) / 1000 : null;
+  const pct = `${Math.floor(r.fraction * 100)}%`;
+  if (left === null) return pct;
+  const at = new Date(r.etaAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  return `${pct} · ${left < 60 ? "under a minute" : `about ${minutes(left)}`} left, ready around ${at}`;
+}
+
 function dateLabel(iso) {
   return new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 }
@@ -20,7 +40,7 @@ async function load() {
   state = await res.json();
   render();
   clearTimeout(pollTimer);
-  const busy = state.inbox.length || state.docs.some((d) => d.status === "processing");
+  const busy = state.inbox.length || state.docs.some((d) => d.status === "processing" || liveRendering(d));
   pollTimer = setTimeout(load, busy ? 10000 : 60000);
 }
 
@@ -31,7 +51,7 @@ function render() {
     ? `<div class="section-label">Waiting for the Mac</div><ul class="docs">${inbox
         .map(
           (i) => `<li class="doc"><span class="title" style="font-family:var(--serif);font-size:19px">${esc(i.fileName)}</span>
-            <div class="meta">Uploaded ${dateLabel(i.uploadedAt)} · picked up when the Mac is awake</div>
+            <div class="meta">${i.isRetry ? "Asked" : "Uploaded"} ${dateLabel(i.uploadedAt)} · picked up when the Mac is awake</div>
             <div class="side"><button class="quiet" data-cancel="${esc(i.key)}">Cancel</button></div></li>`,
         )
         .join("")}</ul>`
@@ -47,8 +67,17 @@ function render() {
     const pct = p && d.duration ? Math.min(100, (p.position / d.duration) * 100) : 0;
     const left = p && d.duration ? Math.max(0, d.duration - p.position) : d.duration;
     const bits = [d.sourceUrl ? new URL(d.sourceUrl).hostname.replace(/^www\./, "") : d.kind.toUpperCase()];
+    const rendering = liveRendering(d);
+    const stalled = stalledSince(d);
     let pill = "";
-    if (d.status === "processing") pill = `<span class="pill processing">Making audio…</span>`;
+    if (rendering) {
+      pill = `<span class="pill processing">${d.status === "ready" ? "Remaking audio" : "Making audio"}</span>`;
+      bits.push(renderingLabel(rendering));
+    } else if (stalled) {
+      const when = stalled.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+      pill = `<span class="pill failed" title="The Mac may be asleep, or the run stopped">Stalled</span>`;
+      bits.push(`No word from the Mac since ${stalled.toDateString() === new Date().toDateString() ? when : `${dateLabel(stalled.toISOString())} ${when}`}`);
+    } else if (d.status === "processing") pill = `<span class="pill processing">Making audio…</span>`;
     else if (d.status === "failed") pill = `<span class="pill failed" title="${esc(d.error)}">No audio</span>`;
     else if (p?.finishedAt) pill = `<span class="pill done">Finished</span>`;
     if (d.status === "ready" && d.duration) bits.push(p && pct > 1 && !p.finishedAt ? `${minutes(left)} left` : minutes(d.duration));
@@ -56,8 +85,18 @@ function render() {
     return `<li class="doc">
       <a class="title" href="/d/${encodeURIComponent(d.id)}">${esc(d.title)}</a>
       <div class="meta">${pill}<span>${bits.map(esc).join(" · ")}</span></div>
-      ${d.status === "ready" ? `<div class="bar"><span style="width:${pct}%"></span></div>` : ""}
-      <div class="side"><button class="quiet" data-delete="${esc(d.id)}" aria-label="Delete">Delete</button></div>
+      ${
+        d.status === "ready"
+          ? `<div class="bar"><span style="width:${pct}%"></span></div>`
+          : rendering
+            ? `<div class="bar"><span class="rendering" style="width:${rendering.fraction * 100}%"></span></div>`
+            : ""
+      }
+      <div class="side">${
+        (stalled || d.status === "failed") && d.originalKey && !inbox.some((i) => i.isRetry && i.fileName === `Retry: ${d.title}`)
+          ? `<button class="quiet" data-retry="${esc(d.id)}">Retry</button>`
+          : ""
+      }<button class="quiet" data-delete="${esc(d.id)}" aria-label="Delete">Delete</button></div>
     </li>`;
   });
   const shareRows = (state.shares ?? []).map((sh) => {
@@ -90,6 +129,12 @@ document.addEventListener("click", async (e) => {
   if (revoke) {
     if (!confirm("Revoke this link? Anyone using it will lose access.")) return;
     await fetch(`/api/shares/${revoke.dataset.revoke}`, { method: "DELETE" });
+    return load();
+  }
+  const retry = e.target.closest("[data-retry]");
+  if (retry) {
+    const res = await fetch(`/api/docs/${encodeURIComponent(retry.dataset.retry)}/retry`, { method: "POST" });
+    if (!res.ok) alert(await res.text());
     return load();
   }
   const cancel = e.target.closest("[data-cancel]");

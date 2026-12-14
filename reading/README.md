@@ -19,6 +19,10 @@ Every two minutes a launchd job on the Mac runs `reading.py sync`, which:
 3. writes a speech script to `~/Reading/library/<id>/text.md` (`# Heading` lines become chapters),
 4. renders it with Kokoro in parallel processes (about 7× real time on the M4 Max), encodes 48 kbps mono MP3 with ID3 chapters, and uploads it.
 
+While it renders, the Mac posts its progress (share of the text spoken, and time left from the rate so far) to `/api/pipeline/progress` every 10 seconds. The library shows it as a percentage and a ready-by time, and hides it once a report is two minutes old, so a killed run doesn't look stuck. A document that is still processing with no report for two minutes (or 15 minutes after it was added, if none came) is shown as *Stalled*.
+
+**Retry**, on a stalled or failed document, puts a request in `inbox/` (listed under *Waiting for the Mac*). The next `sync` uploads the audio if a complete `audio.mp3` is on the Mac (it has its chapter tags and is newer than `text.md`), otherwise renders `text.md` again, otherwise extracts the text again. It does nothing if the Mac already has the document as ready, for example if the Mac was only asleep.
+
 Files that fail are moved to iCloud `Reading/failed/` with an `.error.txt` beside them. Scanned PDFs have no text and need OCR first; they stay readable on the site, just without audio.
 
 ## Listening
@@ -37,7 +41,7 @@ cd reading/pipeline && uv run reading.py render <id>
 
 The new audio replaces the old one, and the feed episode updates.
 
-Other commands: `uv run reading.py add <file or url>` (process now), `uv run reading.py refresh <id>` (extract the text again from the original after an extraction fix, discarding edits to `text.md`, then re-render) and `uv run reading.py list`. Manual commands wait for any run in progress; the launchd `sync` skips instead. A re-render keeps the old audio live until the new one is uploaded, but its podcast episode is replaced, so apps lose their place in it.
+Other commands: `uv run reading.py add <file or url>` (process now), `uv run reading.py refresh <id>` (extract the text again from the original after an extraction fix, discarding edits to `text.md`, then re-render) `uv run reading.py publish <id>` (upload the audio already rendered, when a render finished but its upload failed) and `uv run reading.py list`. Manual commands wait for any run in progress; the launchd `sync` skips instead. A re-render keeps the old audio live until the new one is uploaded, but its podcast episode is replaced, so apps lose their place in it.
 
 Text goes to Kokoro in chunks of at most 250 characters, split at sentence ends, because its voices are best at 100–200 tokens and rush above about 400.
 
