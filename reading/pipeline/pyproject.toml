@@ -1,0 +1,21 @@
+[project]
+name = "reading-pipeline"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "kokoro-onnx>=0.4",
+  "pymupdf4llm>=0.0.17",
+  "python-docx>=1.1",
+  "lameenc>=1.7",
+  "mutagen>=1.47",
+  "numpy",
+  "requests",
+  "soundfile",
+  "trafilatura>=2.4.0",
+]
+
+[project.scripts]
+reading = "reading:main"
+
+[tool.uv]
+package = false

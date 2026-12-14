@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex">
+  <title>Reading</title>
+  <link rel="icon" href="/favicon.svg">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <main class="login">
+    <form method="post" action="/login">
+      <h1>Reading</h1>
+      <input type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus required>
+      <input type="hidden" name="next" id="next">
+      <p class="error" id="error" hidden>That password didn't work.</p>
+      <button class="primary" type="submit">Sign in</button>
+    </form>
+  </main>
+  <script>
+    const params = new URLSearchParams(location.search);
+    document.getElementById("next").value = params.get("next") || "/";
+    document.getElementById("error").hidden = !params.has("error");
+  </script>
+</body>
+</html>

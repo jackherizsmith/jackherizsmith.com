@@ -1,0 +1,152 @@
+const list = document.getElementById("list");
+const inboxEl = document.getElementById("inbox");
+let state = null;
+let pollTimer = null;
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+function minutes(seconds) {
+  const m = Math.round(seconds / 60);
+  return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`;
+}
+
+function dateLabel(iso) {
+  return new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+}
+
+async function load() {
+  const res = await fetch("/api/library", { cache: "no-store" });
+  if (res.status === 401) return location.assign("/login");
+  state = await res.json();
+  render();
+  clearTimeout(pollTimer);
+  const busy = state.inbox.length || state.docs.some((d) => d.status === "processing");
+  pollTimer = setTimeout(load, busy ? 10000 : 60000);
+}
+
+function render() {
+  const { docs, progress, inbox } = state;
+
+  inboxEl.innerHTML = inbox.length
+    ? `<div class="section-label">Waiting for the Mac</div><ul class="docs">${inbox
+        .map(
+          (i) => `<li class="doc"><span class="title" style="font-family:var(--serif);font-size:19px">${esc(i.fileName)}</span>
+            <div class="meta">Uploaded ${dateLabel(i.uploadedAt)} · picked up when the Mac is awake</div>
+            <div class="side"><button class="quiet" data-cancel="${esc(i.key)}">Cancel</button></div></li>`,
+        )
+        .join("")}</ul>`
+    : "";
+
+  if (!docs.length) {
+    list.innerHTML = `<p class="empty">Nothing here yet. Add a document to start.</p>`;
+    return;
+  }
+
+  const rows = docs.map((d) => {
+    const p = progress[d.id];
+    const pct = p && d.duration ? Math.min(100, (p.position / d.duration) * 100) : 0;
+    const left = p && d.duration ? Math.max(0, d.duration - p.position) : d.duration;
+    const bits = [d.sourceUrl ? new URL(d.sourceUrl).hostname.replace(/^www\./, "") : d.kind.toUpperCase()];
+    let pill = "";
+    if (d.status === "processing") pill = `<span class="pill processing">Making audio…</span>`;
+    else if (d.status === "failed") pill = `<span class="pill failed" title="${esc(d.error)}">No audio</span>`;
+    else if (p?.finishedAt) pill = `<span class="pill done">Finished</span>`;
+    if (d.status === "ready" && d.duration) bits.push(p && pct > 1 && !p.finishedAt ? `${minutes(left)} left` : minutes(d.duration));
+    bits.push(`Added ${dateLabel(d.addedAt)}`);
+    return `<li class="doc">
+      <a class="title" href="/d/${encodeURIComponent(d.id)}">${esc(d.title)}</a>
+      <div class="meta">${pill}<span>${bits.map(esc).join(" · ")}</span></div>
+      ${d.status === "ready" ? `<div class="bar"><span style="width:${pct}%"></span></div>` : ""}
+      <div class="side"><button class="quiet" data-delete="${esc(d.id)}" aria-label="Delete">Delete</button></div>
+    </li>`;
+  });
+  list.innerHTML = `<div class="section-label">Library</div><ul class="docs">${rows.join("")}</ul>`;
+}
+
+document.addEventListener("click", async (e) => {
+  const del = e.target.closest("[data-delete]");
+  if (del) {
+    const doc = state.docs.find((d) => d.id === del.dataset.delete);
+    if (!confirm(`Delete "${doc.title}" and its audio?`)) return;
+    await fetch(`/api/docs/${encodeURIComponent(doc.id)}`, { method: "DELETE" });
+    return load();
+  }
+  const cancel = e.target.closest("[data-cancel]");
+  if (cancel) {
+    await fetch(`/api/inbox/${encodeURIComponent(cancel.dataset.cancel)}`, { method: "DELETE" });
+    return load();
+  }
+});
+
+async function uploadFiles(files) {
+  if (!files.length) return;
+  const form = new FormData();
+  for (const f of files) form.append("file", f, f.name);
+  inboxEl.insertAdjacentHTML("afterbegin", `<p class="empty" id="uploading">Uploading ${files.length} file${files.length > 1 ? "s" : ""}…</p>`);
+  const res = await fetch("/api/upload", { method: "POST", body: form });
+  if (!res.ok) alert(`Upload failed: ${await res.text()}`);
+  load();
+}
+
+document.getElementById("file").addEventListener("change", (e) => {
+  uploadFiles([...e.target.files]);
+  e.target.value = "";
+});
+
+const drop = document.getElementById("drop");
+for (const type of ["dragenter", "dragover"]) {
+  document.addEventListener(type, (e) => {
+    e.preventDefault();
+    drop.classList.add("over");
+  });
+}
+for (const type of ["dragleave", "drop"]) {
+  document.addEventListener(type, (e) => {
+    e.preventDefault();
+    if (type === "dragleave" && e.relatedTarget) return;
+    drop.classList.remove("over");
+  });
+}
+document.addEventListener("drop", (e) => uploadFiles([...(e.dataTransfer?.files ?? [])]));
+
+const dialog = document.getElementById("feed-dialog");
+document.getElementById("listen").addEventListener("click", () => {
+  const url = state.feedUrl;
+  const bare = url.replace(/^https?:\/\//, "");
+  document.getElementById("feed-url").value = url;
+  document.getElementById("open-apple").href = `podcast://${bare}`;
+  document.getElementById("open-overcast").href = `overcast://x-callback-url/add?url=${encodeURIComponent(url)}`;
+  document.getElementById("open-pocketcasts").href = `pktc://subscribe/${bare}`;
+  dialog.showModal();
+});
+document.getElementById("link-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = document.getElementById("link");
+  const res = await fetch("/api/link", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: input.value }) });
+  if (!res.ok) return alert(await res.text());
+  input.value = "";
+  load();
+});
+
+const bookmarkDialog = document.getElementById("bookmark-dialog");
+document.getElementById("bookmark").addEventListener("click", () => {
+  const code = `javascript:(()=>{const f=document.createElement('form');f.method='POST';f.action=${JSON.stringify(state.captureUrl).replace(/"/g, "'")};f.target='_blank';f.enctype='multipart/form-data';f.acceptCharset='utf-8';const a=(n,v)=>{const i=document.createElement('input');i.type='hidden';i.name=n;i.value=v;f.appendChild(i)};a('url',location.href);a('title',document.title);a('html','<!DOCTYPE html>'+document.documentElement.outerHTML);document.body.appendChild(f);f.submit();f.remove()})()`;
+  document.getElementById("bookmarklet").href = code;
+  document.getElementById("bookmarklet-code").value = code;
+  bookmarkDialog.showModal();
+});
+document.getElementById("close-bookmark").addEventListener("click", () => bookmarkDialog.close());
+document.getElementById("copy-bookmarklet").addEventListener("click", async (e) => {
+  await navigator.clipboard.writeText(document.getElementById("bookmarklet-code").value);
+  e.target.textContent = "Copied";
+  setTimeout(() => (e.target.textContent = "Copy code"), 1500);
+});
+
+document.getElementById("close-feed").addEventListener("click", () => dialog.close());
+document.getElementById("copy-feed").addEventListener("click", async (e) => {
+  await navigator.clipboard.writeText(state.feedUrl);
+  e.target.textContent = "Copied";
+  setTimeout(() => (e.target.textContent = "Copy link"), 1500);
+});
+
+load();

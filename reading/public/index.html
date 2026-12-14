@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex">
+  <meta name="apple-mobile-web-app-title" content="Reading">
+  <title>Reading</title>
+  <link rel="icon" href="/favicon.svg">
+  <link rel="apple-touch-icon" href="/cover.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="masthead">
+      <h1>Reading</h1>
+      <div class="actions">
+        <button id="listen">Listen in a podcast app</button>
+        <label class="button primary" for="file">Add</label>
+        <input id="file" type="file" accept=".pdf,.docx,.md,.txt,.html,.htm" multiple hidden>
+      </div>
+    </header>
+
+    <form class="link-form" id="link-form">
+      <input type="url" id="link" placeholder="Paste a link to an article" required>
+      <button type="submit">Add link</button>
+    </form>
+
+    <div class="drop" id="drop">Drop PDFs, Word documents, web pages or text files here. The Mac turns them into audio within a few minutes.
+      <button class="quiet" id="bookmark" type="button">Save pages from your browser</button></div>
+
+    <div id="inbox"></div>
+    <div id="list"><p class="empty">Loading…</p></div>
+  </div>
+
+  <dialog id="feed-dialog">
+    <h2>Listen anywhere</h2>
+    <p>Follow this private feed in your podcast app. It downloads episodes for offline listening, keeps your place and plays with the phone locked. Keep the link to yourself: anyone who has it can listen.</p>
+    <div class="row">
+      <a class="button primary" id="open-apple">Apple Podcasts</a>
+      <a class="button" id="open-overcast">Overcast</a>
+      <a class="button" id="open-pocketcasts">Pocket Casts</a>
+    </div>
+    <input type="text" id="feed-url" readonly>
+    <div class="row" style="margin-top:12px;justify-content:space-between">
+      <button id="copy-feed">Copy link</button>
+      <button class="quiet" id="close-feed">Close</button>
+    </div>
+  </dialog>
+
+  <dialog id="bookmark-dialog">
+    <h2>Save to Reading</h2>
+    <p>Some sites block automated fetching, and some pages are behind a login. This bookmark sends the page exactly as your browser shows it.</p>
+    <p><strong>On a computer:</strong> drag this to your bookmarks bar: <a class="button primary" id="bookmarklet">Save to Reading</a></p>
+    <p><strong>On iPhone:</strong> copy the code below, bookmark any page in Safari, then edit that bookmark and paste the code over its address. On an article, open your bookmarks and tap it.</p>
+    <input type="text" id="bookmarklet-code" readonly>
+    <div class="row" style="margin-top:12px;justify-content:space-between">
+      <button id="copy-bookmarklet">Copy code</button>
+      <button class="quiet" id="close-bookmark">Close</button>
+    </div>
+  </dialog>
+
+  <script type="module" src="/library.js"></script>
+</body>
+</html>

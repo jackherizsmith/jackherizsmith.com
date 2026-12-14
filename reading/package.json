@@ -1,0 +1,22 @@
+{
+  "name": "jackherizsmith-reading",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "vendor": "mkdir -p public/vendor && cp node_modules/pdfjs-dist/build/pdf.min.mjs node_modules/pdfjs-dist/build/pdf.worker.min.mjs node_modules/docx-preview/dist/docx-preview.min.js node_modules/jszip/dist/jszip.min.js node_modules/marked/lib/marked.esm.js node_modules/dompurify/dist/purify.es.mjs public/vendor/",
+    "dev": "npm run vendor && wrangler dev",
+    "check": "tsc --noEmit",
+    "deploy": "npm run vendor && tsc --noEmit && wrangler deploy"
+  },
+  "dependencies": {
+    "docx-preview": "^0.3.5",
+    "dompurify": "^3.5.1",
+    "jszip": "^3.10.1",
+    "marked": "^18.4.1",
+    "pdfjs-dist": "^4.10.38"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.3",
+    "wrangler": "^4.172.1"
+  }
+}

@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex">
+  <title>Reading</title>
+  <link rel="icon" href="/favicon.svg">
+  <link rel="apple-touch-icon" href="/cover.png">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="button quiet" href="/" aria-label="Back to library">←</a>
+    <div class="doc-title" id="title"></div>
+    <a class="button" id="live" target="_blank" rel="noopener" hidden>Live page</a>
+    <a class="button hide-small" id="dl-original">Original</a>
+    <a class="button hide-small" id="dl-audio" hidden>MP3</a>
+  </header>
+
+  <div id="notice"></div>
+  <main class="original" id="original"></main>
+
+  <div class="player" id="player" hidden>
+    <div class="chapter" id="chapter"></div>
+    <div class="scrub">
+      <span id="elapsed">0:00</span>
+      <input type="range" id="seek" min="0" max="1000" value="0" aria-label="Position">
+      <span id="remaining">0:00</span>
+    </div>
+    <div class="controls">
+      <div class="side"><select id="chapters" aria-label="Chapter"></select></div>
+      <button class="quiet" id="back" aria-label="Back 15 seconds">−15</button>
+      <button class="primary play" id="play" aria-label="Play">▶</button>
+      <button class="quiet" id="fwd" aria-label="Forward 30 seconds">+30</button>
+      <div class="side right"><button id="speed" aria-label="Speed">1×</button></div>
+    </div>
+    <audio id="audio" preload="metadata"></audio>
+  </div>
+
+  <script type="module" src="/reader.js"></script>
+</body>
+</html>

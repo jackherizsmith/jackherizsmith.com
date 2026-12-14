@@ -1,0 +1,17 @@
+name = "jackherizsmith-reading"
+main = "src/index.ts"
+compatibility_date = "2026-07-01"
+account_id = "85b961317beda990b849f53bb3167d4c"
+routes = [
+  { pattern = "reading.jackherizsmith.com", custom_domain = true },
+  { pattern = "reading.jackherizsmith.com/*", zone_name = "jackherizsmith.com" },
+]
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "jackherizsmith-reading"
