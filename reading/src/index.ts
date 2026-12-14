@@ -25,6 +25,7 @@ type Doc = {
   words?: number;
   voice?: string;
   renderedAt?: string;
+  rendering?: { fraction: number; etaAt: string | null; updatedAt: string };
 };
 
 type Share = { docId: string; createdAt: string; expiresAt: string | null };
@@ -114,6 +115,14 @@ async function route(request: Request, env: Env): Promise<Response> {
       const { [shareMatch[1]]: _revoked, ...rest } = all;
       return rest;
     });
+    return Response.json({ ok: true });
+  }
+
+  const retryMatch = path.match(/^\/api\/docs\/([^/]+)\/retry$/);
+  if (retryMatch && method === "POST") {
+    const doc = await findDoc(env, retryMatch[1]);
+    if (!doc.originalKey) throw new HttpError(400, "Nothing on the Mac to retry; add the link again");
+    await env.BUCKET.put(`inbox/${crypto.randomUUID()}`, "", { customMetadata: { fileName: `Retry: ${doc.title}`, retry: doc.id } });
     return Response.json({ ok: true });
   }
 
@@ -222,7 +231,12 @@ async function libraryResponse(env: Env, origin: string): Promise<Response> {
     {
       docs: [...docs].sort((a, b) => b.addedAt.localeCompare(a.addedAt)),
       progress,
-      inbox: inbox.objects.map((o) => ({ key: o.key.slice("inbox/".length), fileName: o.customMetadata?.fileName ?? o.key, uploadedAt: o.uploaded })),
+      inbox: inbox.objects.map((o) => ({
+        key: o.key.slice("inbox/".length),
+        fileName: o.customMetadata?.fileName ?? o.key,
+        uploadedAt: o.uploaded,
+        isRetry: !!o.customMetadata?.retry,
+      })),
       feedUrl: `${origin}/feed/${env.FEED_TOKEN}.xml`,
       captureUrl: `${origin}/capture?t=${capture}`,
       shares: Object.entries(shares)
@@ -486,7 +500,7 @@ async function rss(env: Env, origin: string): Promise<Response> {
 async function pipeline(request: Request, env: Env, action: string, url: URL): Promise<Response> {
   const key = url.searchParams.get("key") ?? "";
   const method = request.method;
-  if (action !== "inbox" && action !== "doc" && !key) throw new HttpError(400, "key required");
+  if (action !== "inbox" && action !== "doc" && action !== "progress" && !key) throw new HttpError(400, "key required");
 
   if (action === "inbox" && method === "GET") {
     const listed = await env.BUCKET.list({ prefix: "inbox/", include: ["customMetadata"] });
@@ -497,6 +511,7 @@ async function pipeline(request: Request, env: Env, action: string, url: URL): P
         fileName: o.customMetadata?.fileName,
         url: o.customMetadata?.url,
         captured: o.customMetadata?.captured === "1",
+        retry: o.customMetadata?.retry,
       })),
     });
   }
@@ -532,10 +547,24 @@ async function pipeline(request: Request, env: Env, action: string, url: URL): P
     await updateJson<{ docs: Doc[] }>(env, LIBRARY_KEY, { docs: [] }, (lib) => {
       const existing = lib.docs.find((d) => d.id === doc.id);
       previousAudio = existing?.audioKey;
-      const merged = { ...existing, ...doc, title: existing?.title && existing.title !== doc.title && existing.status === "ready" ? existing.title : doc.title };
+      const merged = { ...existing, ...doc, rendering: undefined, title: existing?.title && existing.title !== doc.title && existing.status === "ready" ? existing.title : doc.title };
       return { docs: [...lib.docs.filter((d) => d.id !== doc.id), merged] };
     });
     if (previousAudio && doc.audioKey && previousAudio !== doc.audioKey) await env.BUCKET.delete(previousAudio);
+    return Response.json({ ok: true });
+  }
+  if (action === "progress" && method === "POST") {
+    const body = (await request.json()) as { id?: string; fraction?: number; secondsLeft?: number | null };
+    const fraction = Math.min(1, Math.max(0, Number(body.fraction) || 0));
+    const now = Date.now();
+    const rendering = {
+      fraction,
+      etaAt: typeof body.secondsLeft === "number" ? new Date(now + body.secondsLeft * 1000).toISOString() : null,
+      updatedAt: new Date(now).toISOString(),
+    };
+    await updateJson<{ docs: Doc[] }>(env, LIBRARY_KEY, { docs: [] }, (lib) => ({
+      docs: lib.docs.map((d) => (d.id === body.id ? { ...d, rendering } : d)),
+    }));
     return Response.json({ ok: true });
   }
   throw new HttpError(404, "Unknown pipeline action");

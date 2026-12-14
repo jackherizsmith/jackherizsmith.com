@@ -126,6 +126,7 @@ button.danger { color: var(--danger); }
 .doc .side { grid-row: 1 / span 2; grid-column: 2; display: flex; gap: 4px; align-items: center; }
 .doc .bar { grid-column: 1; height: 3px; background: var(--track); border-radius: 3px; overflow: hidden; margin-top: 6px; max-width: 320px; }
 .doc .bar > span { display: block; height: 100%; background: var(--accent); }
+.doc .bar > span.rendering { opacity: 0.5; transition: width 1s; }
 .pill { font-size: 12px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); }
 .pill.processing { border-color: color-mix(in srgb, var(--accent) 50%, var(--line)); color: var(--accent); }
 .pill.failed { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); }
