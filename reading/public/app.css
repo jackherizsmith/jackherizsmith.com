@@ -242,6 +242,10 @@ dialog input[type="text"] {
   background: var(--sheet);
   color: var(--ink);
 }
+dialog .link-form input[type="text"] { width: auto; font: inherit; font-size: 15px; padding: 9px 14px; border-radius: 999px; }
+#subscriptions-dialog { width: 520px; }
+#subscriptions-dialog .title { font-family: var(--serif); font-size: 19px; line-height: 1.25; }
+#subscriptions-dialog .side { grid-row: 1; }
 .drop button { display: block; margin: 6px auto 0; font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
 .original .prose { width: 100%; max-width: 680px; font-family: var(--serif); font-size: 19px; line-height: 1.6; overflow-wrap: anywhere; }
 .prose h1, .prose h2, .prose h3 { font-weight: 400; line-height: 1.2; margin: 1.6em 0 0.5em; }

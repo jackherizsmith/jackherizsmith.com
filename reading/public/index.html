@@ -16,6 +16,7 @@
     <header class="masthead">
       <h1>Reading</h1>
       <div class="actions">
+        <button id="subscriptions">Subscriptions</button>
         <button id="listen">Listen in a podcast app</button>
         <label class="button primary" for="file">Add</label>
         <input id="file" type="file" accept=".pdf,.docx,.md,.txt,.html,.htm" multiple hidden>
@@ -46,6 +47,20 @@
     <div class="row" style="margin-top:12px;justify-content:space-between">
       <button id="copy-feed">Copy link</button>
       <button class="quiet" id="close-feed">Close</button>
+    </div>
+  </dialog>
+
+  <dialog id="subscriptions-dialog">
+    <h2>Subscriptions</h2>
+    <p>Follow a Substack and each new post is read aloud and added to your podcast feed.</p>
+    <form class="link-form" id="subscribe-form">
+      <input type="text" id="subscribe-url" placeholder="Substack link, name or @handle" aria-label="Substack link, name or @handle" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+      <button type="submit">Follow</button>
+    </form>
+    <p id="subscribe-error" class="pill failed" role="alert" hidden></p>
+    <div id="subscription-list"></div>
+    <div class="row" style="margin:12px 0 0;justify-content:flex-end">
+      <button class="quiet" id="close-subscriptions">Close</button>
     </div>
   </dialog>
 

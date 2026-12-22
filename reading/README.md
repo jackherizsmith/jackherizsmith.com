@@ -9,6 +9,7 @@ Any of:
 - **Add** on the site (or drag files onto the library). They wait in R2 under `inbox/` until the Mac picks them up.
 - **Paste a link** on the site. The Mac fetches the page with an honest user agent (`ReadingPipeline/1.0`), keeps a snapshot, and reads the article that [trafilatura](https://trafilatura.readthedocs.io) extracts, opening with its title, author and site. Sites that refuse automated fetches (401/403/429) fail with a note to use the bookmark instead; there is deliberately no attempt to get round them.
 - **Save to Reading**, a bookmarklet from *Save pages from your browser* on the library page. It posts the page as your browser has it (including pages behind your own logins) to `/capture`, which is authorised by a token derived from `SITE_PASSWORD`, so changing the password means reinstalling the bookmark. Sites with a strict `form-action` CSP will block it; paste the link there instead.
+- **Subscriptions** on the site: follow a Substack by link, name or `@handle`, and new posts are added by themselves (see below).
 - A `.txt` or `.md` file containing nothing but a URL is treated as a link.
 - Drop the file into **iCloud Drive › Reading › inbox** (works from the iPhone share sheet: *Save to Files*).
 
@@ -24,6 +25,14 @@ While it renders, the Mac posts its progress (share of the text spoken, and time
 **Retry**, on a stalled or failed document, puts a request in `inbox/` (listed under *Waiting for the Mac*). The next `sync` uploads the audio if a complete `audio.mp3` is on the Mac (it has its chapter tags and is newer than `text.md`), otherwise renders `text.md` again, otherwise extracts the text again. It does nothing if the Mac already has the document as ready, for example if the Mac was only asleep.
 
 Files that fail are moved to iCloud `Reading/failed/` with an `.error.txt` beside them. Scanned PDFs have no text and need OCR first; they stay readable on the site, just without audio.
+
+## Subscriptions
+
+`sync` checks each followed newsletter's RSS feed at most every 15 minutes and puts posts published since you followed it into `inbox/`, where they are handled like a pasted link. Nothing from the back catalogue is added; paste a link for an older post. If the Mac was asleep it catches up from the feed, which holds roughly the last 20 posts.
+
+Paid posts are only previews in the feed (they end in a *Read more* link), so they aren't read. The newest one skipped is linked in the Subscriptions dialog; if you pay for that newsletter, open it and use the *Save to Reading* bookmark.
+
+Subscriptions live in `subscriptions.json` in the bucket. A feed that can't be checked shows its error in the dialog and is tried again at the next check.
 
 ## Listening
 

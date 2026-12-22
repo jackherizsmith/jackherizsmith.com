@@ -31,11 +31,26 @@ type Doc = {
 type Share = { docId: string; createdAt: string; expiresAt: string | null };
 type Shares = Record<string, Share>;
 
+type Post = { title: string; url: string; publishedAt: string };
+type Subscription = {
+  id: string;
+  feedUrl: string;
+  title: string;
+  addedAt: string;
+  checkedAt?: string;
+  error?: string | null;
+  latest?: Post | null;
+  skipped?: Post | null;
+  seen?: string[];
+};
+type SubscriptionReport = Partial<Subscription> & { id: string; queue?: Post[] };
+
 type Progress = Record<string, { position: number; duration: number; updatedAt: string; finishedAt?: string | null }>;
 
 const LIBRARY_KEY = "library.json";
 const PROGRESS_KEY = "progress.json";
 const SHARES_KEY = "shares.json";
+const SUBSCRIPTIONS_KEY = "subscriptions.json";
 const SHARE_HEADERS = { "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer" };
 const COOKIE = "reading_session";
 const YEAR = 60 * 60 * 24 * 365;
@@ -108,6 +123,12 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   if (path === "/api/upload" && method === "POST") return upload(request, env);
   if (path === "/api/link" && method === "POST") return addLink(request, env);
+  if (path === "/api/subscriptions" && method === "POST") return subscribe(request, env);
+  const subscriptionMatch = path.match(/^\/api\/subscriptions\/([\w-]+)$/);
+  if (subscriptionMatch && method === "DELETE") {
+    await updateJson<Subscription[]>(env, SUBSCRIPTIONS_KEY, [], (all) => all.filter((s) => s.id !== subscriptionMatch[1]));
+    return Response.json({ ok: true });
+  }
   if (path === "/api/shares" && method === "POST") return createShare(request, env, url.origin);
   const shareMatch = path.match(/^\/api\/shares\/([A-Za-z0-9]+)$/);
   if (shareMatch && method === "DELETE") {
@@ -220,12 +241,13 @@ async function findDoc(env: Env, id: string): Promise<Doc> {
 }
 
 async function libraryResponse(env: Env, origin: string): Promise<Response> {
-  const [docs, progress, inbox, capture, shares] = await Promise.all([
+  const [docs, progress, inbox, capture, shares, subscriptions] = await Promise.all([
     loadDocs(env),
     readJson<Progress>(env, PROGRESS_KEY, {}).then((r) => r.value),
     env.BUCKET.list({ prefix: "inbox/", include: ["customMetadata"] }),
     captureToken(env),
     readJson<Shares>(env, SHARES_KEY, {}).then((r) => r.value),
+    loadSubscriptions(env),
   ]);
   return Response.json(
     {
@@ -237,6 +259,7 @@ async function libraryResponse(env: Env, origin: string): Promise<Response> {
         uploadedAt: o.uploaded,
         isRetry: !!o.customMetadata?.retry,
       })),
+      subscriptions: subscriptions.map(({ seen: _seen, ...s }) => s).sort((a, b) => a.title.localeCompare(b.title)),
       feedUrl: `${origin}/feed/${env.FEED_TOKEN}.xml`,
       captureUrl: `${origin}/capture?t=${capture}`,
       shares: Object.entries(shares)
@@ -330,6 +353,66 @@ async function renameDoc(request: Request, env: Env, id: string): Promise<Respon
   await updateJson<{ docs: Doc[] }>(env, LIBRARY_KEY, { docs: [] }, (lib) => ({
     docs: lib.docs.map((d) => (d.id === id ? { ...d, title: clean } : d)),
   }));
+  return Response.json({ ok: true });
+}
+
+// ---------- subscriptions ----------
+
+async function loadSubscriptions(env: Env): Promise<Subscription[]> {
+  return (await readJson<Subscription[]>(env, SUBSCRIPTIONS_KEY, [])).value;
+}
+
+function feedUrlFor(input: string): string {
+  const text = input.trim();
+  const handle = text.match(/^@([\w-]+)$/);
+  if (handle) return `https://substack.com/@${handle[1]}`;
+  if (/^[\w-]+$/.test(text)) return `https://${text.toLowerCase()}.substack.com/feed`;
+  let url: URL;
+  try {
+    url = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+  } catch {
+    throw new HttpError(400, "That doesn't look like a Substack link or name");
+  }
+  const publication = url.hostname === "open.substack.com" && url.pathname.match(/^\/pub\/([\w-]+)/);
+  if (publication) return `https://${publication[1]}.substack.com/feed`;
+  if (/^(www\.)?substack\.com$/.test(url.hostname)) {
+    const profile = url.pathname.match(/^\/@([\w-]+)/);
+    if (!profile) throw new HttpError(400, "Paste the newsletter's own link, or its @handle");
+    return `https://substack.com/@${profile[1]}`;
+  }
+  return `https://${url.host}/feed`;
+}
+
+async function subscribe(request: Request, env: Env): Promise<Response> {
+  const { url } = (await request.json()) as { url?: string };
+  const feedUrl = feedUrlFor(String(url ?? ""));
+  const subscription: Subscription = {
+    id: crypto.randomUUID(),
+    feedUrl,
+    title: feedUrl.replace(/^https:\/\/(www\.)?|\/feed$/g, ""),
+    addedAt: new Date().toISOString(),
+  };
+  await updateJson<Subscription[]>(env, SUBSCRIPTIONS_KEY, [], (all) => (all.some((s) => s.feedUrl === feedUrl) ? all : [...all, subscription]));
+  return Response.json({ ok: true });
+}
+
+async function recordCheck(request: Request, env: Env): Promise<Response> {
+  const { queue = [], ...report } = (await request.json()) as SubscriptionReport;
+  const existing = await loadSubscriptions(env);
+  const isDuplicate = existing.some((s) => s.id !== report.id && s.feedUrl === report.feedUrl);
+  if (existing.some((s) => s.id === report.id) && !isDuplicate) {
+    for (const post of queue) {
+      await env.BUCKET.put(`inbox/${crypto.randomUUID()}`, post.url, {
+        httpMetadata: { contentType: "text/plain" },
+        customMetadata: { fileName: post.title.slice(0, 200), url: post.url },
+      });
+    }
+  }
+  await updateJson<Subscription[]>(env, SUBSCRIPTIONS_KEY, [], (all) =>
+    isDuplicate
+      ? all.filter((s) => s.id !== report.id)
+      : all.map((s) => (s.id === report.id ? { ...s, ...report, checkedAt: new Date().toISOString() } : s)),
+  );
   return Response.json({ ok: true });
 }
 
@@ -500,6 +583,8 @@ async function rss(env: Env, origin: string): Promise<Response> {
 async function pipeline(request: Request, env: Env, action: string, url: URL): Promise<Response> {
   const key = url.searchParams.get("key") ?? "";
   const method = request.method;
+  if (action === "subscriptions" && method === "GET") return Response.json({ subscriptions: await loadSubscriptions(env) });
+  if (action === "subscriptions" && method === "POST") return recordCheck(request, env);
   if (action !== "inbox" && action !== "doc" && action !== "progress" && !key) throw new HttpError(400, "key required");
 
   if (action === "inbox" && method === "GET") {

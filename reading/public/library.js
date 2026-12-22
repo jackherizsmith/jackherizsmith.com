@@ -40,12 +40,13 @@ async function load() {
   state = await res.json();
   render();
   clearTimeout(pollTimer);
-  const busy = state.inbox.length || state.docs.some((d) => d.status === "processing" || liveRendering(d));
+  const busy = state.inbox.length || state.subscriptions.some((s) => !s.checkedAt) || state.docs.some((d) => d.status === "processing" || liveRendering(d));
   pollTimer = setTimeout(load, busy ? 10000 : 60000);
 }
 
 function render() {
   const { docs, progress, inbox } = state;
+  renderSubscriptions();
 
   inboxEl.innerHTML = inbox.length
     ? `<div class="section-label">Waiting for the Mac</div><ul class="docs">${inbox
@@ -111,7 +112,30 @@ function render() {
   }`;
 }
 
+function renderSubscriptions() {
+  const postLink = (p) => `<a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title)}</a>`;
+  const rows = state.subscriptions.map((s) => {
+    const lines = [];
+    if (s.error) lines.push(`<span class="pill failed">Can't check</span><span>${esc(s.error)}</span>`);
+    else if (!s.checkedAt) lines.push("<span>Waiting for the Mac to check it</span>");
+    else if (s.latest) lines.push(`<span>Latest: ${postLink(s.latest)}, ${dateLabel(s.latest.publishedAt)}</span>`);
+    else lines.push("<span>No posts yet</span>");
+    if (s.skipped) lines.push(`<span>Not read, paid post: ${postLink(s.skipped)}</span>`);
+    return `<li class="doc"><span class="title">${esc(s.title)}</span>
+      ${lines.map((l) => `<div class="meta">${l}</div>`).join("")}
+      <div class="side"><button class="quiet" data-unsubscribe="${esc(s.id)}">Unfollow</button></div></li>`;
+  });
+  document.getElementById("subscription-list").innerHTML = rows.length ? `<ul class="docs">${rows.join("")}</ul>` : "";
+}
+
 document.addEventListener("click", async (e) => {
+  const unsubscribe = e.target.closest("[data-unsubscribe]");
+  if (unsubscribe) {
+    const subscription = state.subscriptions.find((s) => s.id === unsubscribe.dataset.unsubscribe);
+    if (!confirm(`Unfollow ${subscription.title}? Posts already in your library stay.`)) return;
+    await fetch(`/api/subscriptions/${subscription.id}`, { method: "DELETE" });
+    return load();
+  }
   const del = e.target.closest("[data-delete]");
   if (del) {
     const doc = state.docs.find((d) => d.id === del.dataset.delete);
@@ -190,6 +214,20 @@ document.getElementById("link-form").addEventListener("submit", async (e) => {
   const input = document.getElementById("link");
   const res = await fetch("/api/link", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: input.value }) });
   if (!res.ok) return alert(await res.text());
+  input.value = "";
+  load();
+});
+
+const subscriptionsDialog = document.getElementById("subscriptions-dialog");
+document.getElementById("subscriptions").addEventListener("click", () => subscriptionsDialog.showModal());
+document.getElementById("close-subscriptions").addEventListener("click", () => subscriptionsDialog.close());
+document.getElementById("subscribe-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = document.getElementById("subscribe-url");
+  const error = document.getElementById("subscribe-error");
+  const res = await fetch("/api/subscriptions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: input.value }) });
+  error.hidden = res.ok;
+  if (!res.ok) return (error.textContent = await res.text());
   input.value = "";
   load();
 });

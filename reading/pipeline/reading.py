@@ -12,6 +12,7 @@ import traceback
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import numpy as np
@@ -36,6 +37,7 @@ SUPPORTED = {".pdf", ".docx", ".md", ".txt", ".html", ".htm"}
 URL = re.compile(r"^https?://\S+$")
 USER_AGENT = "ReadingPipeline/1.0 (personal read-aloud of saved articles)"
 PART_SIZE = 50 * 1024 * 1024
+FEED_CHECK_SECONDS = 15 * 60
 
 
 def log(*args):
@@ -99,6 +101,14 @@ class Api:
 
     def upsert(self, doc):
         self.s.post(self._url("doc"), json=doc, timeout=30).raise_for_status()
+
+    def subscriptions(self):
+        r = self.s.get(self._url("subscriptions"), timeout=30)
+        r.raise_for_status()
+        return r.json()["subscriptions"]
+
+    def report_subscription(self, report):
+        self.s.post(self._url("subscriptions"), json=report, timeout=30).raise_for_status()
 
     def progress(self, doc_id, fraction, seconds_left):
         self.s.post(self._url("progress"), json={"id": doc_id, "fraction": fraction, "secondsLeft": seconds_left}, timeout=10).raise_for_status()
@@ -622,6 +632,83 @@ def upload_audio(api, folder, doc, duration, marks, words):
     log(f"  ready: {duration / 60:.1f} min, {audio.stat().st_size / 1e6:.1f} MB")
 
 
+def resolve_feed_url(url):
+    handle = re.fullmatch(r"https://substack\.com/@([\w-]+)", url)
+    if not handle:
+        return url
+    r = requests.get(f"https://substack.com/api/v1/user/{handle.group(1)}/public_profile", headers={"User-Agent": USER_AGENT}, timeout=30)
+    if r.status_code == 404:
+        raise ValueError("there's no Substack profile with that handle")
+    r.raise_for_status()
+    publication = r.json().get("primaryPublication")
+    if not publication:
+        raise ValueError("that profile has no newsletter of its own; paste the newsletter's link instead")
+    return f"https://{publication.get('custom_domain') or publication['subdomain'] + '.substack.com'}/feed"
+
+
+def read_feed(subscription):
+    from lxml import etree
+
+    r = requests.get(resolve_feed_url(subscription["feedUrl"]), headers={"User-Agent": USER_AGENT}, timeout=60)
+    if r.status_code == 404:
+        raise ValueError("there's no newsletter at this address")
+    r.raise_for_status()
+    try:
+        channel = etree.fromstring(r.content, etree.XMLParser(resolve_entities=False)).find("channel")
+    except etree.XMLSyntaxError:
+        channel = None
+    if channel is None:
+        raise ValueError("this site has no feed to follow")
+
+    posts = []
+    for item in channel.findall("item"):
+        url, published = (item.findtext("link") or "").strip(), item.findtext("pubDate")
+        if not URL.match(url) or not published:
+            continue
+        body = item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded") or ""
+        posts.append({
+            "title": (item.findtext("title") or url).strip(),
+            "url": url,
+            "publishedAt": parsedate_to_datetime(published).astimezone(timezone.utc).isoformat(),
+            "guid": item.findtext("guid") or url,
+            "is_paid": bool(re.search(r">\s*Read more\s*</a>\s*</p>\s*$", body)),
+        })
+    posts.sort(key=lambda p: datetime.fromisoformat(p["publishedAt"]))
+
+    seen = subscription.get("seen") or []
+    followed_at = datetime.fromisoformat(subscription["addedAt"])
+    new = [p for p in posts if datetime.fromisoformat(p["publishedAt"]) > followed_at and p["guid"] not in seen]
+    public = lambda p: {k: p[k] for k in ("title", "url", "publishedAt")}
+    report = {
+        "feedUrl": r.url,
+        "title": (channel.findtext("title") or "").strip() or subscription["title"],
+        "error": None,
+        "latest": public(posts[-1]) if posts else None,
+        "seen": (seen + [p["guid"] for p in new])[-200:],
+        "queue": [public(p) for p in new if not p["is_paid"]],
+    }
+    paid = [p for p in new if p["is_paid"]]
+    if paid:
+        report["skipped"] = public(paid[-1])
+    return report
+
+
+def check_subscriptions(api):
+    for subscription in api.subscriptions():
+        checked_at = subscription.get("checkedAt")
+        if checked_at and time.time() - datetime.fromisoformat(checked_at).timestamp() < FEED_CHECK_SECONDS:
+            continue
+        try:
+            report = read_feed(subscription)
+        except Exception as e:
+            log(f"couldn't check {subscription['title']}: {e}")
+            is_unreachable = isinstance(e, (requests.ConnectionError, requests.Timeout))
+            report = {"error": "couldn't reach this site" if is_unreachable else str(e)}
+        for post in report.get("queue", []):
+            log(f"new post from {report['title']}: {post['title']}")
+        api.report_subscription({"id": subscription["id"], **report})
+
+
 def sync(api):
     INBOX.mkdir(parents=True, exist_ok=True)
     FAILED.mkdir(parents=True, exist_ok=True)
@@ -635,6 +722,11 @@ def sync(api):
             log(f"failed: {path.name}: {e}")
             shutil.move(path, FAILED / path.name)
             (FAILED / f"{path.name}.error.txt").write_text(f"{e}\n\n{traceback.format_exc()}")
+
+    try:
+        check_subscriptions(api)
+    except requests.RequestException as e:
+        log(f"couldn't check subscriptions: {e}")
 
     for obj in api.inbox():
         process_inbox_item(api, obj)
