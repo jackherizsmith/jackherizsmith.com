@@ -24,6 +24,8 @@ A Cron Trigger runs every two minutes. It checks subscriptions, starts the conta
 
 **Interruptions.** Cloudflare can stop a container at any time, and its disk is lost. Long documents are therefore rendered in parts, saved under `docs/<id>/parts/`. If the container has stopped and a document is still processing, the cron queues it again and it carries on from the last saved part. After three interruptions it is marked as failed, and **Retry** starts the count again.
 
+**Cost limit.** Rendering is meant to stay inside the container allowance included in Workers Paid (375 vCPU-minutes, 25 GiB-hours and 200 GB-hours a month), because Cloudflare has no spending cap. `Renderer` records every run and allows 75 minutes of container time in any 31 days (`RENDER_LIMIT_MS`), about eight hours of audio. That is at most 300 vCPU-minutes, 15 GiB-hours and 25 GB-hours, whichever day the billing month starts. At the limit an alarm stops the container, saved parts are kept, new items wait, and the library says when audio starts again; these stops don't count as interruptions. The allowance is shared with every other container on the account and this limit only sees its own use, so lower it if another project starts using containers heavily, or if `instance_type` gets bigger.
+
 While it renders, the container posts its progress to `/api/pipeline/progress` every 10 seconds. The library shows a percentage and a ready-by time, hidden once a report is two minutes old. A processing document with no report for two minutes (15 if none came) is shown as *Stalled*.
 
 Files that can't be read show as *No audio*, with the reason on hover. Scanned PDFs have no text and need OCR first; they stay readable on the site.

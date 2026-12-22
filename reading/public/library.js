@@ -45,18 +45,21 @@ async function load() {
 }
 
 function render() {
-  const { docs, progress, inbox } = state;
+  const { docs, progress, inbox, pausedUntil } = state;
   renderSubscriptions();
 
-  inboxEl.innerHTML = inbox.length
+  const pausedNote = pausedUntil
+    ? `<p class="empty">This month's free audio time is used up. New audio starts again by itself on ${esc(dateLabel(pausedUntil))}.</p>`
+    : "";
+  inboxEl.innerHTML = pausedNote + (inbox.length
     ? `<div class="section-label">Waiting</div><ul class="docs">${inbox
         .map(
           (i) => `<li class="doc"><span class="title" style="font-family:var(--serif);font-size:19px">${esc(i.fileName)}</span>
-            <div class="meta">${i.isRetry ? "Asked" : "Uploaded"} ${dateLabel(i.uploadedAt)} · starts within a couple of minutes</div>
+            <div class="meta">${i.isRetry ? "Asked" : "Uploaded"} ${dateLabel(i.uploadedAt)} · ${pausedUntil ? "waiting for free audio time" : "starts within a couple of minutes"}</div>
             <div class="side"><button class="quiet" data-cancel="${esc(i.key)}">Cancel</button></div></li>`,
         )
         .join("")}</ul>`
-    : "";
+    : "");
 
   if (!docs.length) {
     list.innerHTML = `<p class="empty">Nothing here yet. Add a document to start.</p>`;
@@ -74,6 +77,8 @@ function render() {
     if (rendering) {
       pill = `<span class="pill processing">${d.status === "ready" ? "Remaking audio" : "Making audio"}</span>`;
       bits.push(renderingLabel(rendering));
+    } else if (pausedUntil && d.status === "processing") {
+      pill = `<span class="pill processing">Paused</span>`;
     } else if (stalled) {
       const when = stalled.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
       pill = `<span class="pill failed" title="The run stopped; it is tried again by itself">Stalled</span>`;
@@ -94,7 +99,7 @@ function render() {
             : ""
       }
       <div class="side">${
-        (stalled || d.status === "failed") && d.originalKey && !inbox.some((i) => i.isRetry && i.fileName === `Retry: ${d.title}`)
+        ((stalled && !pausedUntil) || d.status === "failed") && d.originalKey && !inbox.some((i) => i.isRetry && i.fileName === `Retry: ${d.title}`)
           ? `<button class="quiet" data-retry="${esc(d.id)}">Retry</button>`
           : ""
       }<button class="quiet" data-delete="${esc(d.id)}" aria-label="Delete">Delete</button></div>

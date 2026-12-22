@@ -53,6 +53,8 @@ type FeedPost = Post & { guid: string; isPreview: boolean };
 type StoredSession = { iv: string; data: string; connectedAt: string; expiredAt?: string | null };
 type SubstackPost = { id: number; title: string; audience: string; wordcount?: number; body_html: string | null; canonical_url: string; publishedBylines?: { name: string }[] };
 
+type Run = { startedAt: number; endedAt?: number };
+
 type Progress = Record<string, { position: number; duration: number; updatedAt: string; finishedAt?: string | null }>;
 
 const LIBRARY_KEY = "library.json";
@@ -64,6 +66,9 @@ const USER_AGENT = "ReadingPipeline/1.0 (personal read-aloud of saved articles)"
 const FEED_CHECK_MS = 15 * 60_000;
 const CONTAINER_IDLE_MS = 20 * 60_000;
 const MAX_INTERRUPTIONS = 3;
+const RENDER_LIMIT_MS = 75 * 60_000;
+const RENDER_WINDOW_MS = 31 * 24 * 60 * 60_000;
+const MIN_RUN_MS = 5 * 60_000;
 const SHARE_HEADERS = { "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer" };
 const COOKIE = "reading_session";
 const YEAR = 60 * 60 * 24 * 365;
@@ -82,24 +87,84 @@ export default {
     await checkSubscriptions(env).catch((e) => console.error("subscriptions", e));
     const renderer = env.RENDERER.getByName("renderer");
     if (await renderer.keepAlive()) return;
-    await requeueInterrupted(env);
+    const { pausedUntil, wasStoppedByLimit } = await renderer.allowance();
+    if (pausedUntil) return;
+    await requeueInterrupted(env, !wasStoppedByLimit);
     const waiting = await env.BUCKET.list({ prefix: "inbox/", limit: 1 });
     if (waiting.objects.length) await renderer.ensureRunning();
   },
 } satisfies ExportedHandler<Env>;
 
 export class Renderer extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const current = this.runs().at(-1);
+    if (ctx.container?.running && current) this.watch(ctx.container, current.startedAt);
+  }
+
   async ensureRunning(): Promise<void> {
     const container = this.ctx.container;
     if (!container) throw new Error("No container is configured");
     if (!container.running) {
+      this.endRuns();
+      const left = this.timeLeft();
+      if (left < MIN_RUN_MS) return;
+      const startedAt = Date.now();
+      this.ctx.storage.kv.put("runs", [...this.runs(), { startedAt }]);
+      this.ctx.storage.kv.delete("wasStoppedByLimit");
+      await this.ctx.storage.setAlarm(startedAt + left);
       container.start({
         enableInternet: true,
         env: { READING_API: this.env.SITE_URL, READING_PIPELINE_TOKEN: this.env.PIPELINE_TOKEN },
       });
-      this.ctx.waitUntil(container.monitor().catch((e) => console.error("renderer stopped", e)));
+      this.watch(container, startedAt);
     }
     await container.setInactivityTimeout(CONTAINER_IDLE_MS);
+  }
+
+  async alarm(): Promise<void> {
+    const container = this.ctx.container;
+    if (!container?.running) return;
+    const left = this.timeLeft();
+    if (left > 0) return this.ctx.storage.setAlarm(Date.now() + left);
+    this.ctx.storage.kv.put("wasStoppedByLimit", true);
+    await container.destroy();
+  }
+
+  async allowance(): Promise<{ pausedUntil: string | null; wasStoppedByLimit: boolean }> {
+    if (!this.ctx.container?.running) this.endRuns();
+    const wasStoppedByLimit = this.ctx.storage.kv.get<boolean>("wasStoppedByLimit") ?? false;
+    let needed = MIN_RUN_MS - this.timeLeft();
+    if (this.ctx.container?.running || needed <= 0) return { pausedUntil: null, wasStoppedByLimit };
+    const windowStart = Date.now() - RENDER_WINDOW_MS;
+    for (const { startedAt, endedAt = Date.now() } of this.runs()) {
+      const from = Math.max(startedAt, windowStart);
+      if (endedAt - from >= needed) return { pausedUntil: new Date(from + needed + RENDER_WINDOW_MS).toISOString(), wasStoppedByLimit };
+      needed -= endedAt - from;
+    }
+    throw new Error("The render limit is shorter than one run");
+  }
+
+  private runs(): Run[] {
+    const windowStart = Date.now() - RENDER_WINDOW_MS;
+    return (this.ctx.storage.kv.get<Run[]>("runs") ?? []).filter((r) => !r.endedAt || r.endedAt > windowStart);
+  }
+
+  private endRuns(startedAt?: number) {
+    const runs = this.runs();
+    const isEnding = (r: Run) => !r.endedAt && (startedAt === undefined || r.startedAt === startedAt);
+    if (runs.some(isEnding)) this.ctx.storage.kv.put("runs", runs.map((r) => (isEnding(r) ? { ...r, endedAt: Date.now() } : r)));
+  }
+
+  private timeLeft(): number {
+    const now = Date.now();
+    const used = this.runs().reduce((total, r) => total + (r.endedAt ?? now) - Math.max(r.startedAt, now - RENDER_WINDOW_MS), 0);
+    return RENDER_LIMIT_MS - used;
+  }
+
+  private watch(container: Container, startedAt: number) {
+    const stopped = container.monitor().catch((e) => console.error("renderer stopped", e));
+    this.ctx.waitUntil(stopped.then(() => this.endRuns(startedAt)));
   }
 
   async keepAlive(): Promise<boolean> {
@@ -118,13 +183,13 @@ async function enqueue(env: Env, body: ReadableStream | string | null, contentTy
   await env.BUCKET.put(`inbox/${crypto.randomUUID()}`, body ?? "", { httpMetadata: { contentType }, customMetadata: metadata });
 }
 
-async function requeueInterrupted(env: Env) {
+async function requeueInterrupted(env: Env, shouldCount: boolean) {
   const interrupted = (await loadDocs(env)).filter((d) => d.status === "processing");
   if (!interrupted.length) return;
   const inbox = await env.BUCKET.list({ prefix: "inbox/", include: ["customMetadata"] });
   const queued = new Set(inbox.objects.map((o) => o.customMetadata?.retry));
   for (const doc of interrupted.filter((d) => !queued.has(d.id))) {
-    const interruptions = (doc.interruptions ?? 0) + 1;
+    const interruptions = (doc.interruptions ?? 0) + (shouldCount ? 1 : 0);
     const hasGivenUp = interruptions > MAX_INTERRUPTIONS;
     if (!hasGivenUp) await enqueue(env, "", "text/plain", { fileName: `Retry: ${doc.title}`, retry: doc.id });
     await updateDoc(env, doc.id, hasGivenUp ? { status: "failed", error: "The audio kept being interrupted" } : { interruptions });
@@ -316,7 +381,7 @@ async function findDoc(env: Env, id: string): Promise<Doc> {
 }
 
 async function libraryResponse(env: Env, origin: string): Promise<Response> {
-  const [docs, progress, inbox, capture, shares, subscriptions, substack] = await Promise.all([
+  const [docs, progress, inbox, capture, shares, subscriptions, substack, pausedUntil] = await Promise.all([
     loadDocs(env),
     readJson<Progress>(env, PROGRESS_KEY, {}).then((r) => r.value),
     env.BUCKET.list({ prefix: "inbox/", include: ["customMetadata"] }),
@@ -324,9 +389,14 @@ async function libraryResponse(env: Env, origin: string): Promise<Response> {
     readJson<Shares>(env, SHARES_KEY, {}).then((r) => r.value),
     loadSubscriptions(env),
     readJson<StoredSession | null>(env, SUBSTACK_KEY, null).then((r) => r.value),
+    env.RENDERER.getByName("renderer")
+      .allowance()
+      .then((a) => a.pausedUntil)
+      .catch((e) => (console.error("allowance", e), null)),
   ]);
   return Response.json(
     {
+      pausedUntil,
       docs: [...docs].sort((a, b) => b.addedAt.localeCompare(a.addedAt)),
       progress,
       inbox: inbox.objects.map((o) => ({
