@@ -44,7 +44,7 @@ if (doc) {
   document.getElementById("title").textContent = doc.title;
   const dlOriginal = document.getElementById("dl-original");
   dlOriginal.href = `${fileBase}/original?download`;
-  if (doc.status === "processing" && !isShared) notice.innerHTML = `<div class="notice">The audio is being made on the Mac. This page will pick it up when you next open it.</div>`;
+  if (doc.status === "processing" && !isShared) notice.innerHTML = `<div class="notice">The audio is being made. This page will pick it up when you next open it.</div>`;
   if (doc.status === "failed") notice.innerHTML = `<div class="notice failed">No audio for this one: ${esc(doc.error)}</div>`;
   if (doc.sourceUrl) {
     const live = document.getElementById("live");

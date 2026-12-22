@@ -1,9 +1,14 @@
+import { DurableObject, waitUntil } from "cloudflare:workers";
+import { XMLParser } from "fast-xml-parser";
+
 interface Env {
   ASSETS: Fetcher;
   BUCKET: R2Bucket;
   SITE_PASSWORD: string;
   FEED_TOKEN: string;
   PIPELINE_TOKEN: string;
+  SITE_URL: string;
+  RENDERER: DurableObjectNamespace<Renderer>;
 }
 
 type Chapter = { title: string; start: number };
@@ -25,6 +30,7 @@ type Doc = {
   words?: number;
   voice?: string;
   renderedAt?: string;
+  interruptions?: number;
   rendering?: { fraction: number; etaAt: string | null; updatedAt: string };
 };
 
@@ -43,7 +49,9 @@ type Subscription = {
   skipped?: Post | null;
   seen?: string[];
 };
-type SubscriptionReport = Partial<Subscription> & { id: string; queue?: Post[] };
+type FeedPost = Post & { guid: string; isPreview: boolean };
+type StoredSession = { iv: string; data: string; connectedAt: string; expiredAt?: string | null };
+type SubstackPost = { id: number; title: string; audience: string; wordcount?: number; body_html: string | null; canonical_url: string; publishedBylines?: { name: string }[] };
 
 type Progress = Record<string, { position: number; duration: number; updatedAt: string; finishedAt?: string | null }>;
 
@@ -51,6 +59,11 @@ const LIBRARY_KEY = "library.json";
 const PROGRESS_KEY = "progress.json";
 const SHARES_KEY = "shares.json";
 const SUBSCRIPTIONS_KEY = "subscriptions.json";
+const SUBSTACK_KEY = "substack.json";
+const USER_AGENT = "ReadingPipeline/1.0 (personal read-aloud of saved articles)";
+const FEED_CHECK_MS = 15 * 60_000;
+const CONTAINER_IDLE_MS = 20 * 60_000;
+const MAX_INTERRUPTIONS = 3;
 const SHARE_HEADERS = { "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer" };
 const COOKIE = "reading_session";
 const YEAR = 60 * 60 * 24 * 365;
@@ -65,7 +78,58 @@ export default {
       return new Response("Something went wrong", { status: 500 });
     }
   },
+  async scheduled(_controller, env): Promise<void> {
+    await checkSubscriptions(env).catch((e) => console.error("subscriptions", e));
+    const renderer = env.RENDERER.getByName("renderer");
+    if (await renderer.keepAlive()) return;
+    await requeueInterrupted(env);
+    const waiting = await env.BUCKET.list({ prefix: "inbox/", limit: 1 });
+    if (waiting.objects.length) await renderer.ensureRunning();
+  },
 } satisfies ExportedHandler<Env>;
+
+export class Renderer extends DurableObject<Env> {
+  async ensureRunning(): Promise<void> {
+    const container = this.ctx.container;
+    if (!container) throw new Error("No container is configured");
+    if (!container.running) {
+      container.start({
+        enableInternet: true,
+        env: { READING_API: this.env.SITE_URL, READING_PIPELINE_TOKEN: this.env.PIPELINE_TOKEN },
+      });
+      this.ctx.waitUntil(container.monitor().catch((e) => console.error("renderer stopped", e)));
+    }
+    await container.setInactivityTimeout(CONTAINER_IDLE_MS);
+  }
+
+  async keepAlive(): Promise<boolean> {
+    const container = this.ctx.container;
+    if (!container?.running) return false;
+    await container.setInactivityTimeout(CONTAINER_IDLE_MS);
+    return true;
+  }
+}
+
+function startRendering(env: Env) {
+  waitUntil(env.RENDERER.getByName("renderer").ensureRunning().catch((e) => console.error("couldn't start the renderer", e)));
+}
+
+async function enqueue(env: Env, body: ReadableStream | string | null, contentType: string, metadata: Record<string, string>) {
+  await env.BUCKET.put(`inbox/${crypto.randomUUID()}`, body ?? "", { httpMetadata: { contentType }, customMetadata: metadata });
+}
+
+async function requeueInterrupted(env: Env) {
+  const interrupted = (await loadDocs(env)).filter((d) => d.status === "processing");
+  if (!interrupted.length) return;
+  const inbox = await env.BUCKET.list({ prefix: "inbox/", include: ["customMetadata"] });
+  const queued = new Set(inbox.objects.map((o) => o.customMetadata?.retry));
+  for (const doc of interrupted.filter((d) => !queued.has(d.id))) {
+    const interruptions = (doc.interruptions ?? 0) + 1;
+    const hasGivenUp = interruptions > MAX_INTERRUPTIONS;
+    if (!hasGivenUp) await enqueue(env, "", "text/plain", { fileName: `Retry: ${doc.title}`, retry: doc.id });
+    await updateDoc(env, doc.id, hasGivenUp ? { status: "failed", error: "The audio kept being interrupted" } : { interruptions });
+  }
+}
 
 class HttpError extends Error {
   constructor(public status: number, message: string) {
@@ -129,6 +193,11 @@ async function route(request: Request, env: Env): Promise<Response> {
     await updateJson<Subscription[]>(env, SUBSCRIPTIONS_KEY, [], (all) => all.filter((s) => s.id !== subscriptionMatch[1]));
     return Response.json({ ok: true });
   }
+  if (path === "/api/substack" && method === "PUT") return connectSubstack(request, env);
+  if (path === "/api/substack" && method === "DELETE") {
+    await env.BUCKET.delete(SUBSTACK_KEY);
+    return Response.json({ ok: true });
+  }
   if (path === "/api/shares" && method === "POST") return createShare(request, env, url.origin);
   const shareMatch = path.match(/^\/api\/shares\/([A-Za-z0-9]+)$/);
   if (shareMatch && method === "DELETE") {
@@ -142,8 +211,10 @@ async function route(request: Request, env: Env): Promise<Response> {
   const retryMatch = path.match(/^\/api\/docs\/([^/]+)\/retry$/);
   if (retryMatch && method === "POST") {
     const doc = await findDoc(env, retryMatch[1]);
-    if (!doc.originalKey) throw new HttpError(400, "Nothing on the Mac to retry; add the link again");
-    await env.BUCKET.put(`inbox/${crypto.randomUUID()}`, "", { customMetadata: { fileName: `Retry: ${doc.title}`, retry: doc.id } });
+    if (!doc.originalKey) throw new HttpError(400, "Nothing was saved to retry; add it again");
+    await updateDoc(env, doc.id, { interruptions: 0 });
+    await enqueue(env, "", "text/plain", { fileName: `Retry: ${doc.title}`, retry: doc.id });
+    startRendering(env);
     return Response.json({ ok: true });
   }
 
@@ -234,6 +305,10 @@ async function loadDocs(env: Env): Promise<Doc[]> {
   return (await readJson<{ docs: Doc[] }>(env, LIBRARY_KEY, { docs: [] })).value.docs;
 }
 
+async function updateDoc(env: Env, id: string, changes: Partial<Doc>) {
+  await updateJson<{ docs: Doc[] }>(env, LIBRARY_KEY, { docs: [] }, (lib) => ({ docs: lib.docs.map((d) => (d.id === id ? { ...d, ...changes } : d)) }));
+}
+
 async function findDoc(env: Env, id: string): Promise<Doc> {
   const doc = (await loadDocs(env)).find((d) => d.id === id);
   if (!doc) throw new HttpError(404, "No such document");
@@ -241,13 +316,14 @@ async function findDoc(env: Env, id: string): Promise<Doc> {
 }
 
 async function libraryResponse(env: Env, origin: string): Promise<Response> {
-  const [docs, progress, inbox, capture, shares, subscriptions] = await Promise.all([
+  const [docs, progress, inbox, capture, shares, subscriptions, substack] = await Promise.all([
     loadDocs(env),
     readJson<Progress>(env, PROGRESS_KEY, {}).then((r) => r.value),
     env.BUCKET.list({ prefix: "inbox/", include: ["customMetadata"] }),
     captureToken(env),
     readJson<Shares>(env, SHARES_KEY, {}).then((r) => r.value),
     loadSubscriptions(env),
+    readJson<StoredSession | null>(env, SUBSTACK_KEY, null).then((r) => r.value),
   ]);
   return Response.json(
     {
@@ -260,6 +336,7 @@ async function libraryResponse(env: Env, origin: string): Promise<Response> {
         isRetry: !!o.customMetadata?.retry,
       })),
       subscriptions: subscriptions.map(({ seen: _seen, ...s }) => s).sort((a, b) => a.title.localeCompare(b.title)),
+      substack: substack && { connectedAt: substack.connectedAt, expiredAt: substack.expiredAt ?? null },
       feedUrl: `${origin}/feed/${env.FEED_TOKEN}.xml`,
       captureUrl: `${origin}/capture?t=${capture}`,
       shares: Object.entries(shares)
@@ -288,11 +365,9 @@ async function upload(request: Request, env: Env): Promise<Response> {
   if (!files.length) throw new HttpError(400, "No file");
   for (const file of files) {
     const fileName = file.name.replace(/[/\\]/g, "-");
-    await env.BUCKET.put(`inbox/${crypto.randomUUID()}`, file.stream(), {
-      httpMetadata: { contentType: file.type || "application/octet-stream" },
-      customMetadata: { fileName },
-    });
+    await enqueue(env, file.stream(), file.type || "application/octet-stream", { fileName });
   }
+  startRendering(env);
   return Response.json({ ok: true, count: files.length });
 }
 
@@ -305,10 +380,10 @@ async function addLink(request: Request, env: Env): Promise<Response> {
     throw new HttpError(400, "That doesn't look like a link");
   }
   if (!/^https?:$/.test(parsed.protocol)) throw new HttpError(400, "Only http and https links");
-  await env.BUCKET.put(`inbox/${crypto.randomUUID()}`, parsed.href, {
-    httpMetadata: { contentType: "text/plain" },
-    customMetadata: { fileName: parsed.href, url: parsed.href },
-  });
+  const restricted = await fetchRestrictedPost(env, parsed.href).catch(() => null);
+  if (restricted?.html) await enqueueCaptured(env, restricted.html, restricted.title, parsed.href);
+  else await enqueue(env, parsed.href, "text/plain", { fileName: parsed.href, url: parsed.href });
+  startRendering(env);
   return Response.json({ ok: true });
 }
 
@@ -321,14 +396,12 @@ async function capture(request: Request, env: Env, url: URL): Promise<Response> 
   const title = String(form.get("title") ?? "").slice(0, 200) || pageUrl;
   const html = String(form.get("html") ?? "");
   if (!/^https?:\/\//.test(pageUrl) || !html) throw new HttpError(400, "Nothing to save");
-  await env.BUCKET.put(`inbox/${crypto.randomUUID()}`, html, {
-    httpMetadata: { contentType: "text/html; charset=utf-8" },
-    customMetadata: { fileName: title, url: pageUrl, captured: "1" },
-  });
+  await enqueueCaptured(env, html, title, pageUrl);
+  startRendering(env);
   const body = `<!DOCTYPE html><html lang="en-GB"><head><meta charset="utf-8"><title>Saved</title>${PAGE_STYLE}</head>
 <body><main class="login"><div style="max-width:420px"><h1>Saved</h1>
 <p style="font-family:var(--serif);font-size:19px">${xml(title)}</p>
-<p style="color:var(--muted)">The Mac will read it aloud within a few minutes. You can close this tab.</p>
+<p style="color:var(--muted)">It will be read aloud within a few minutes. You can close this tab.</p>
 <p><a class="button" href="/">Open the library</a></p></div></main></body></html>`;
   return new Response(body, { headers: { "Content-Type": "text/html; charset=utf-8" } });
 }
@@ -393,27 +466,170 @@ async function subscribe(request: Request, env: Env): Promise<Response> {
     addedAt: new Date().toISOString(),
   };
   await updateJson<Subscription[]>(env, SUBSCRIPTIONS_KEY, [], (all) => (all.some((s) => s.feedUrl === feedUrl) ? all : [...all, subscription]));
+  waitUntil(checkSubscriptions(env, subscription.id).catch((e) => console.error("subscriptions", e)));
   return Response.json({ ok: true });
 }
 
-async function recordCheck(request: Request, env: Env): Promise<Response> {
-  const { queue = [], ...report } = (await request.json()) as SubscriptionReport;
-  const existing = await loadSubscriptions(env);
-  const isDuplicate = existing.some((s) => s.id !== report.id && s.feedUrl === report.feedUrl);
-  if (existing.some((s) => s.id === report.id) && !isDuplicate) {
-    for (const post of queue) {
-      await env.BUCKET.put(`inbox/${crypto.randomUUID()}`, post.url, {
-        httpMetadata: { contentType: "text/plain" },
-        customMetadata: { fileName: post.title.slice(0, 200), url: post.url },
-      });
+const feedParser = new XMLParser({ ignoreAttributes: true, parseTagValue: false, htmlEntities: true, isArray: (name) => name === "item" });
+
+async function resolveFeedUrl(feedUrl: string): Promise<string> {
+  const handle = feedUrl.match(/^https:\/\/substack\.com\/@([\w-]+)$/)?.[1];
+  if (!handle) return feedUrl;
+  const response = await fetch(`https://substack.com/api/v1/user/${handle}/public_profile`, { headers: { "User-Agent": USER_AGENT } });
+  if (response.status === 404) throw new Error("there's no Substack profile with that handle");
+  if (!response.ok) throw new Error(`Substack answered ${response.status}`);
+  const { primaryPublication } = (await response.json()) as { primaryPublication?: { subdomain: string; custom_domain?: string | null } | null };
+  if (!primaryPublication) throw new Error("that profile has no newsletter of its own; paste the newsletter's link instead");
+  return `https://${primaryPublication.custom_domain || `${primaryPublication.subdomain}.substack.com`}/feed`;
+}
+
+async function readFeed(address: string): Promise<{ feedUrl: string; title: string; posts: FeedPost[] }> {
+  const response = await fetch(await resolveFeedUrl(address), { headers: { "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(30_000) }).catch(() => {
+    throw new Error("couldn't reach this site");
+  });
+  if (response.status === 404) throw new Error("there's no newsletter at this address");
+  if (!response.ok) throw new Error(`this site answered ${response.status}`);
+  let channel: { title?: string; item?: Record<string, string>[] } | undefined;
+  try {
+    channel = feedParser.parse(await response.text())?.rss?.channel;
+  } catch {
+    channel = undefined;
+  }
+  if (!channel) throw new Error("this site has no feed to follow");
+  const posts = (channel.item ?? [])
+    .filter((item) => /^https?:\/\/\S+$/.test(item.link ?? "") && !Number.isNaN(Date.parse(item.pubDate ?? "")))
+    .map((item) => ({
+      title: String(item.title || item.link).trim(),
+      url: item.link,
+      publishedAt: new Date(item.pubDate).toISOString(),
+      guid: String(item.guid || item.link),
+      isPreview: />\s*Read more\s*<\/a>\s*<\/p>\s*$/.test(item["content:encoded"] ?? ""),
+    }))
+    .sort((a, b) => a.publishedAt.localeCompare(b.publishedAt));
+  return { feedUrl: response.url, title: String(channel.title ?? "").trim(), posts };
+}
+
+async function checkSubscriptions(env: Env, onlyId?: string) {
+  const due = (await loadSubscriptions(env)).filter((s) => (onlyId ? s.id === onlyId : !s.checkedAt || Date.now() - Date.parse(s.checkedAt) >= FEED_CHECK_MS));
+  for (const subscription of due) {
+    try {
+      await checkSubscription(env, subscription);
+    } catch (e) {
+      await updateSubscription(env, subscription.id, { error: e instanceof Error ? e.message : String(e) });
     }
   }
+}
+
+async function updateSubscription(env: Env, id: string, changes: Partial<Subscription>) {
   await updateJson<Subscription[]>(env, SUBSCRIPTIONS_KEY, [], (all) =>
-    isDuplicate
-      ? all.filter((s) => s.id !== report.id)
-      : all.map((s) => (s.id === report.id ? { ...s, ...report, checkedAt: new Date().toISOString() } : s)),
+    all.map((s) => (s.id === id ? { ...s, ...changes, checkedAt: new Date().toISOString() } : s)),
   );
+}
+
+async function checkSubscription(env: Env, subscription: Subscription) {
+  const { feedUrl, title, posts } = await readFeed(subscription.feedUrl);
+  const current = await loadSubscriptions(env);
+  if (!current.some((s) => s.id === subscription.id)) return;
+  if (current.some((s) => s.id !== subscription.id && s.feedUrl === feedUrl)) {
+    await updateJson<Subscription[]>(env, SUBSCRIPTIONS_KEY, [], (all) => all.filter((s) => s.id !== subscription.id));
+    return;
+  }
+
+  const toPost = ({ title, url, publishedAt }: FeedPost): Post => ({ title, url, publishedAt });
+  const latest = posts.at(-1);
+  const base = { feedUrl, title: title || subscription.title, error: null, latest: latest ? toPost(latest) : null };
+  let seen = subscription.seen ?? [];
+  let skipped = subscription.skipped ?? null;
+  for (const post of posts.filter((p) => p.publishedAt > subscription.addedAt && !seen.includes(p.guid))) {
+    if (post.isPreview) {
+      const restricted = await fetchRestrictedPost(env, post.url);
+      if (restricted?.html) await enqueueCaptured(env, restricted.html, post.title, post.url);
+      else skipped = toPost(post);
+    } else {
+      await enqueue(env, post.url, "text/plain", { fileName: post.title.slice(0, 200), url: post.url });
+    }
+    seen = [...seen, post.guid].slice(-200);
+    await updateSubscription(env, subscription.id, { ...base, seen, skipped });
+  }
+  await updateSubscription(env, subscription.id, { ...base, seen, skipped });
+}
+
+// ---------- signed-in Substack ----------
+
+const toBase64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+const fromBase64 = (text: string) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+
+async function sessionKey(env: Env): Promise<CryptoKey> {
+  const secret = (await derive(env, "reading-substack-v1")).match(/../g) ?? [];
+  return crypto.subtle.importKey("raw", Uint8Array.from(secret, (h) => parseInt(h, 16)), "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+async function readSubstackSession(env: Env): Promise<string | null> {
+  const stored = (await readJson<StoredSession | null>(env, SUBSTACK_KEY, null)).value;
+  if (!stored || stored.expiredAt) return null;
+  try {
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: fromBase64(stored.iv) }, await sessionKey(env), fromBase64(stored.data));
+    return new TextDecoder().decode(plain);
+  } catch {
+    await markSessionExpired(env);
+    return null;
+  }
+}
+
+async function markSessionExpired(env: Env) {
+  await updateJson<StoredSession | null>(env, SUBSTACK_KEY, null, (s) => s && { ...s, expiredAt: new Date().toISOString() });
+}
+
+function substackApi(path: string, session: string): Promise<Response> {
+  return fetch(`https://substack.com/api/v1/${path}`, { headers: { "User-Agent": USER_AGENT, Cookie: `substack.sid=${session}` }, redirect: "manual" });
+}
+
+async function connectSubstack(request: Request, env: Env): Promise<Response> {
+  const { session: pasted } = (await request.json()) as { session?: string };
+  const session = String(pasted ?? "").trim().replace(/^substack\.sid=/, "").replace(/;$/, "");
+  if (!/^[\w%.~+/=:-]{20,2000}$/.test(session)) throw new HttpError(400, "That doesn't look like a substack.sid cookie");
+  const response = await substackApi("subscriptions", session);
+  if (response.status === 401) throw new HttpError(400, "Substack didn't accept that cookie. Sign in to substack.com again and copy a fresh one");
+  if (!response.ok) throw new HttpError(502, `Substack answered ${response.status}; try again later`);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await sessionKey(env), new TextEncoder().encode(session));
+  const stored: StoredSession = { iv: toBase64(iv), data: toBase64(new Uint8Array(data)), connectedAt: new Date().toISOString() };
+  await env.BUCKET.put(SUBSTACK_KEY, JSON.stringify(stored), { httpMetadata: { contentType: "application/json" } });
   return Response.json({ ok: true });
+}
+
+function isCompletePost(post: SubstackPost): boolean {
+  const words = (post.body_html ?? "").replace(/<[^>]+>/g, " ").split(/\s+/).filter(Boolean).length;
+  return words > 0 && words >= (post.wordcount ?? 0) * 0.8;
+}
+
+/** Null when anyone can read the post. `html` is null when the connected account can't read all of it. */
+async function fetchRestrictedPost(env: Env, postUrl: string): Promise<{ title: string; html: string | null } | null> {
+  const { origin, pathname } = new URL(postUrl);
+  const slug = pathname.match(/^\/p\/([\w-]+)\/?$/)?.[1];
+  const session = slug && (await readSubstackSession(env));
+  if (!session) return null;
+  const response = await fetch(`${origin}/api/v1/posts/${slug}`, { headers: { "User-Agent": USER_AGENT }, signal: AbortSignal.timeout(20_000) });
+  if (!response.ok || !response.headers.get("Content-Type")?.includes("json")) return null;
+  const summary = (await response.json()) as SubstackPost;
+  if (!summary.audience || summary.audience === "everyone") return null;
+
+  const full = await substackApi(`posts/by-id/${Number(summary.id)}`, session);
+  const post = full.ok ? ((await full.json()) as { post: SubstackPost; publication?: { name?: string } }) : null;
+  if (!post || !isCompletePost(post.post)) {
+    if ((await substackApi("subscriptions", session)).status === 401) await markSessionExpired(env);
+    return { title: summary.title, html: null };
+  }
+  const author = post.post.publishedBylines?.map((b) => b.name).join(", ") ?? "";
+  const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${xml(post.post.title)}</title>
+<meta property="og:title" content="${xml(post.post.title)}"><meta name="author" content="${xml(author)}"><meta property="og:site_name" content="${xml(post.publication?.name ?? "")}">
+<style>body{max-width:680px;margin:40px auto;padding:0 20px;font:19px/1.6 Georgia,serif}img{max-width:100%;height:auto}</style></head>
+<body><article><h1>${xml(post.post.title)}</h1>${post.post.body_html}</article></body></html>`;
+  return { title: post.post.title, html };
+}
+
+async function enqueueCaptured(env: Env, html: string, title: string, url: string) {
+  await enqueue(env, html, "text/html; charset=utf-8", { fileName: title.slice(0, 200), url, captured: "1" });
 }
 
 // ---------- share links ----------
@@ -583,9 +799,8 @@ async function rss(env: Env, origin: string): Promise<Response> {
 async function pipeline(request: Request, env: Env, action: string, url: URL): Promise<Response> {
   const key = url.searchParams.get("key") ?? "";
   const method = request.method;
-  if (action === "subscriptions" && method === "GET") return Response.json({ subscriptions: await loadSubscriptions(env) });
-  if (action === "subscriptions" && method === "POST") return recordCheck(request, env);
   if (action !== "inbox" && action !== "doc" && action !== "progress" && !key) throw new HttpError(400, "key required");
+  if (key && !/^(docs|inbox)\//.test(key)) throw new HttpError(403, "Not a document");
 
   if (action === "inbox" && method === "GET") {
     const listed = await env.BUCKET.list({ prefix: "inbox/", include: ["customMetadata"] });
@@ -597,9 +812,17 @@ async function pipeline(request: Request, env: Env, action: string, url: URL): P
         url: o.customMetadata?.url,
         captured: o.customMetadata?.captured === "1",
         retry: o.customMetadata?.retry,
+        mode: o.customMetadata?.mode,
       })),
     });
   }
+  if (action === "inbox" && method === "POST") {
+    const metadata = Object.fromEntries(["fileName", "url", "retry", "mode"].flatMap((k) => (url.searchParams.has(k) ? [[k, url.searchParams.get(k) ?? ""]] : [])));
+    await enqueue(env, request.body, request.headers.get("Content-Type") ?? "application/octet-stream", metadata);
+    startRendering(env);
+    return Response.json({ ok: true });
+  }
+  if (action === "doc" && method === "GET") return Response.json(await findDoc(env, url.searchParams.get("id") ?? ""));
   if (action === "object" && method === "GET") return serveObject(request, env, key);
   if (action === "object" && method === "DELETE") {
     await env.BUCKET.delete(key);
@@ -632,7 +855,7 @@ async function pipeline(request: Request, env: Env, action: string, url: URL): P
     await updateJson<{ docs: Doc[] }>(env, LIBRARY_KEY, { docs: [] }, (lib) => {
       const existing = lib.docs.find((d) => d.id === doc.id);
       previousAudio = existing?.audioKey;
-      const merged = { ...existing, ...doc, rendering: undefined, title: existing?.title && existing.title !== doc.title && existing.status === "ready" ? existing.title : doc.title };
+      const merged = { ...existing, ...doc, rendering: undefined, interruptions: doc.status === "ready" ? undefined : existing?.interruptions, title: existing?.title && existing.title !== doc.title && existing.status === "ready" ? existing.title : doc.title };
       return { docs: [...lib.docs.filter((d) => d.id !== doc.id), merged] };
     });
     if (previousAudio && doc.audioKey && previousAudio !== doc.audioKey) await env.BUCKET.delete(previousAudio);

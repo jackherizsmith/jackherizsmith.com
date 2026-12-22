@@ -1,5 +1,5 @@
 import argparse
-import fcntl
+import hashlib
 import json
 import os
 import re
@@ -11,8 +11,8 @@ import time
 import traceback
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import numpy as np
@@ -22,22 +22,22 @@ API = os.environ.get("READING_API", "https://reading.jackherizsmith.com")
 HOME = Path.home()
 ICLOUD = HOME / "Library/Mobile Documents/com~apple~CloudDocs/Reading"
 INBOX = ICLOUD / "inbox"
-FAILED = ICLOUD / "failed"
 LIBRARY = HOME / "Reading/library"
-MODELS = HOME / "Library/Caches/reading-pipeline/models"
-LOCK = HOME / "Library/Caches/reading-pipeline/sync.lock"
+WORK = Path("/tmp/reading")
+MODELS = Path(os.environ.get("READING_MODELS", "/models"))
 
 VOICE = os.environ.get("READING_VOICE", "af_heart")
 LANG = os.environ.get("READING_LANG", "en-us")
 SPEED = float(os.environ.get("READING_SPEED", "1.0"))
-WORKERS = int(os.environ.get("READING_WORKERS", "6"))
+WORKERS = int(os.environ.get("READING_WORKERS", "4"))
+THREADS = int(os.environ.get("READING_THREADS", "1"))
+BLOCK_SEGMENTS = 100
 SAMPLE_RATE = 24000
 BITRATE = 48
 SUPPORTED = {".pdf", ".docx", ".md", ".txt", ".html", ".htm"}
 URL = re.compile(r"^https?://\S+$")
 USER_AGENT = "ReadingPipeline/1.0 (personal read-aloud of saved articles)"
 PART_SIZE = 50 * 1024 * 1024
-FEED_CHECK_SECONDS = 15 * 60
 
 
 def log(*args):
@@ -102,13 +102,25 @@ class Api:
     def upsert(self, doc):
         self.s.post(self._url("doc"), json=doc, timeout=30).raise_for_status()
 
-    def subscriptions(self):
-        r = self.s.get(self._url("subscriptions"), timeout=30)
+    def doc(self, doc_id):
+        r = self.s.get(self._url("doc"), params={"id": doc_id}, timeout=30)
         r.raise_for_status()
-        return r.json()["subscriptions"]
+        return r.json()
 
-    def report_subscription(self, report):
-        self.s.post(self._url("subscriptions"), json=report, timeout=30).raise_for_status()
+    def fetch(self, key, dest):
+        """Download an object if it exists."""
+        try:
+            self.download(key, dest)
+            return True
+        except requests.HTTPError as e:
+            if e.response.status_code != 404:
+                raise
+            dest.unlink(missing_ok=True)
+            return False
+
+    def enqueue(self, name, data=b"", **metadata):
+        r = self.s.post(self._url("inbox"), params={"fileName": name, **metadata}, data=data, timeout=600)
+        r.raise_for_status()
 
     def progress(self, doc_id, fraction, seconds_left):
         self.s.post(self._url("progress"), json={"id": doc_id, "fraction": fraction, "secondsLeft": seconds_left}, timeout=10).raise_for_status()
@@ -392,7 +404,7 @@ def _init_worker():
     from kokoro_onnx import Kokoro
 
     options = ort.SessionOptions()
-    options.intra_op_num_threads = 2
+    options.intra_op_num_threads = THREADS
     session = ort.InferenceSession(str(MODELS / "kokoro-v1.0.onnx"), options, providers=["CPUExecutionProvider"])
     _kokoro = Kokoro.from_session(session, str(MODELS / "voices-v1.0.bin"))
 
@@ -407,58 +419,106 @@ def _speak(args):
     return samples.astype(np.float32)
 
 
-def render_audio(chapters, out_path, title, report=None, voice=VOICE, lang=LANG, speed=SPEED):
+def encoder():
     import lameenc
 
+    e = lameenc.Encoder()
+    e.set_bit_rate(BITRATE)
+    e.set_in_sample_rate(SAMPLE_RATE)
+    e.set_channels(1)
+    e.set_quality(2)
+    return e
+
+
+def silence(seconds):
+    return np.zeros(int(SAMPLE_RATE * seconds), dtype=np.int16).tobytes()
+
+
+def render_block(pool, block, on_segment):
+    """One separately encoded MP3 stretch, and where in it (in seconds) each chapter that begins there starts."""
+    mp3, starts, samples_in = encoder(), {}, 0
+    out = bytearray()
+    for (ci, begins_chapter, ends_paragraph, text), samples in zip(block, pool.map(_speak, [(s[3], VOICE, LANG, SPEED) for s in block])):
+        if begins_chapter:
+            if ci:
+                pause = silence(1.0)
+                out += mp3.encode(pause)
+                samples_in += len(pause) // 2
+            starts[ci] = samples_in / SAMPLE_RATE
+        pcm = (np.clip(samples, -1, 1) * 32767).astype(np.int16).tobytes() + silence(0.35 if ends_paragraph else 0.12)
+        out += mp3.encode(pcm)
+        samples_in += len(pcm) // 2
+        on_segment(text)
+    out += mp3.flush()
+    return bytes(out), starts
+
+
+def render_audio(api, doc_id, chapters, out_path, title, report):
     segments = []
     for ci, ch in enumerate(chapters):
-        for pi, para in enumerate(ch["paragraphs"]):
+        is_first = True
+        for para in ch["paragraphs"]:
             pieces = split_long(para)
             for k, piece in enumerate(pieces):
-                segments.append((ci, k == len(pieces) - 1, piece))
+                segments.append((ci, is_first, k == len(pieces) - 1, piece))
+                is_first = False
+    blocks = [segments[i:i + BLOCK_SEGMENTS] for i in range(0, len(segments), BLOCK_SEGMENTS)]
+    version = hashlib.sha1(json.dumps([segments, VOICE, LANG, SPEED, BITRATE, BLOCK_SEGMENTS]).encode()).hexdigest()[:12]
+    part = lambda n, ext: f"docs/{doc_id}/parts/{version}/{n}.{ext}"
 
-    encoder = lameenc.Encoder()
-    encoder.set_bit_rate(BITRATE)
-    encoder.set_in_sample_rate(SAMPLE_RATE)
-    encoder.set_channels(1)
-    encoder.set_quality(2)
-
-    pause_para = np.zeros(int(SAMPLE_RATE * 0.35), dtype=np.int16)
-    pause_sentence = np.zeros(int(SAMPLE_RATE * 0.12), dtype=np.int16)
-    pause_chapter = np.zeros(int(SAMPLE_RATE * 1.0), dtype=np.int16)
-    starts = {}
-    total = 0
-    chars_total = sum(len(text) for _, _, text in segments)
-    chars_done = 0
+    chars_total = sum(len(s[3]) for s in segments)
+    chars_done = chars_here = 0
     t0 = last_report = time.time()
-    with open(out_path, "wb") as f, ProcessPoolExecutor(WORKERS, initializer=_init_worker) as pool:
-        results = pool.map(_speak, [(text, voice, lang, speed) for _, _, text in segments], chunksize=1)
-        for n, ((ci, ends_paragraph, text), samples) in enumerate(zip(segments, results), 1):
-            if ci not in starts:
-                if total:
-                    f.write(encoder.encode(pause_chapter.tobytes()))
-                    total += len(pause_chapter)
-                starts[ci] = total
-            pcm = (np.clip(samples, -1, 1) * 32767).astype(np.int16)
-            f.write(encoder.encode(pcm.tobytes()))
-            pause = pause_para if ends_paragraph else pause_sentence
-            f.write(encoder.encode(pause.tobytes()))
-            total += len(pcm) + len(pause)
-            chars_done += len(text)
-            if report and (time.time() - last_report >= 10 or n == len(segments)):
-                last_report = time.time()
-                fraction = chars_done / chars_total
-                elapsed = last_report - t0
-                report(fraction, round(elapsed * (1 - fraction) / fraction) if fraction >= 0.02 else None)
-            if n % 25 == 0 or n == len(segments):
-                done = total / SAMPLE_RATE
-                log(f"  {n}/{len(segments)} segments, {done / 60:.1f} min audio, {done / max(time.time() - t0, 1):.1f}x realtime")
-        f.write(encoder.flush())
 
-    duration = total / SAMPLE_RATE
-    marks = [{"title": chapters[ci]["title"], "start": round(starts[ci] / SAMPLE_RATE, 2)} for ci in sorted(starts)]
+    def on_segment(text):
+        nonlocal chars_done, chars_here, last_report
+        chars_done += len(text)
+        chars_here += len(text)
+        if time.time() - last_report < 10 and chars_done < chars_total:
+            return
+        last_report = time.time()
+        elapsed = last_report - t0
+        report(chars_done / chars_total, round(elapsed * (chars_total - chars_done) / chars_here) if elapsed >= 10 else None)
+
+    marks, saved = [], 0
+    is_resuming = len(blocks) > 1
+    tmp = out_path.parent / "part"
+    with open(out_path, "wb") as f, ProcessPoolExecutor(WORKERS, initializer=_init_worker) as pool:
+        for n, block in enumerate(blocks):
+            # The JSON is uploaded after its MP3, so its presence means the block is complete.
+            is_resuming = is_resuming and api.fetch(part(n, "json"), tmp)
+            if is_resuming:
+                starts = {int(ci): at for ci, at in json.loads(tmp.read_text()).items()}
+                api.download(part(n, "mp3"), tmp)
+                mp3 = tmp.read_bytes()
+                chars_done += sum(len(s[3]) for s in block)
+                saved = n + 1
+            else:
+                mp3, starts = render_block(pool, block, on_segment)
+                if len(blocks) > 1:
+                    tmp.write_bytes(mp3)
+                    api.upload(part(n, "mp3"), tmp, "audio/mpeg")
+                    tmp.write_text(json.dumps(starts))
+                    api.upload(part(n, "json"), tmp, "application/json")
+            offset = f.tell() * 8 / (BITRATE * 1000)
+            marks += [{"title": chapters[ci]["title"], "start": round(offset + at, 2)} for ci, at in sorted(starts.items())]
+            f.write(mp3)
+            log(f"  part {n + 1}/{len(blocks)}, {f.tell() * 8 / (BITRATE * 1000) / 60:.1f} min audio, {time.time() - t0:.0f}s")
+        duration = f.tell() * 8 / (BITRATE * 1000)
+    tmp.unlink(missing_ok=True)
+    if saved:
+        log(f"  carried on from {saved} saved parts")
+    if duration < 1:
+        raise ValueError("the voice produced no audio")
     tag_chapters(out_path, title, marks, duration)
-    return duration, marks
+
+    def remove_parts():
+        if len(blocks) > 1:
+            for n in range(len(blocks)):
+                api.delete(part(n, "json"))
+                api.delete(part(n, "mp3"))
+
+    return duration, marks, remove_parts
 
 
 def tag_chapters(path, title, marks, duration):
@@ -494,21 +554,18 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def ingest_url(api, url, on_listed=None):
+def ingest_url(api, url, on_listed):
     from urllib.parse import urlparse
 
-    tmp = HOME / "Library/Caches/reading-pipeline/download/page.html"
+    tmp = WORK / "download/page.html"
     tmp.parent.mkdir(parents=True, exist_ok=True)
     final = fetch_page(url, tmp)
     parsed = urlparse(final)
     name = (parsed.netloc.removeprefix("www.") + parsed.path).rstrip("/").replace("/", " › ")
-    try:
-        return ingest(api, tmp, f"{name}.html", source_url=final, on_listed=on_listed)
-    finally:
-        tmp.unlink(missing_ok=True)
+    ingest(api, tmp, f"{name}.html", final, on_listed)
 
 
-def ingest(api, source, display_name, source_url=None, on_listed=None):
+def ingest(api, source, display_name, source_url, on_listed):
     ext = source.suffix.lower()
     if ext not in SUPPORTED:
         raise ValueError(f"{ext or 'this file type'} is not supported (use PDF, Word, HTML, Markdown or plain text)")
@@ -516,13 +573,13 @@ def ingest(api, source, display_name, source_url=None, on_listed=None):
         return ingest_url(api, text, on_listed)
     stem = Path(display_name).stem
     doc_id = slugify(stem)
-    folder = LIBRARY / doc_id
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = new_folder(doc_id)
     original = folder / f"original{ext}"
     shutil.copy2(source, original)
     if ext in {".html", ".htm"}:
         shutil.copy2(source, folder / "page.html")
         snapshot(original, source_url or "about:blank")
+        api.upload(f"docs/{doc_id}/page.html", folder / "page.html", "text/plain; charset=utf-8")
 
     doc = {
         "id": doc_id,
@@ -537,22 +594,30 @@ def ingest(api, source, display_name, source_url=None, on_listed=None):
     log(f"{display_name} → {doc_id}")
     api.upload(doc["originalKey"], original, CONTENT_TYPES[ext])
     api.upsert(doc)
-    if on_listed:
-        on_listed()
+    on_listed()
+    with failures_shown(api, doc):
+        write_script(api, doc, folder)
+        render(api, doc, folder)
 
+
+def new_folder(doc_id):
+    folder = WORK / "docs" / doc_id
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    return folder
+
+
+@contextmanager
+def failures_shown(api, doc):
     try:
-        write_script(doc, folder)
-        (folder / "doc.json").write_text(json.dumps(doc, indent=2))
-        render(api, doc_id)
+        yield
     except Exception as e:
-        doc.update(status="failed", error=str(e))
-        (folder / "doc.json").write_text(json.dumps(doc, indent=2))
-        api.upsert(doc)
-        raise
-    return doc_id
+        log(f"failed: {doc['title']}: {e}")
+        traceback.print_exc()
+        api.upsert({**doc, "status": "ready", "error": None} if doc.get("audioKey") else {**doc, "status": "failed", "error": str(e)})
 
 
-def write_script(doc, folder):
+def write_script(api, doc, folder):
     ext = "." + doc["kind"]
     source = folder / "page.html" if ext in {".html", ".htm"} else folder / f"original{ext}"
     title, markdown = extract(source, doc.get("sourceUrl"))
@@ -565,51 +630,44 @@ def write_script(doc, folder):
     if len(script.split()) < 20:
         raise ValueError("no readable text found (a scanned PDF needs OCR first)")
     (folder / "text.md").write_text(script)
+    api.upload(f"docs/{doc['id']}/text.md", folder / "text.md", CONTENT_TYPES[".md"])
 
 
-def refresh(api, doc_id):
-    folder = LIBRARY / doc_id
-    doc = json.loads((folder / "doc.json").read_text())
-    log(f"{doc['title']}: extracting the text again")
-    write_script(doc, folder)
-    (folder / "doc.json").write_text(json.dumps(doc, indent=2))
-    render(api, doc_id)
+def reprocess(api, doc_id, mode):
+    doc = api.doc(doc_id)
+    if mode == "retry" and doc["status"] == "ready":
+        log(f"{doc['title']}: already ready, nothing to retry")
+        return
+    folder = new_folder(doc_id)
+    with failures_shown(api, doc):
+        has_script = mode != "refresh" and api.fetch(f"docs/{doc_id}/text.md", folder / "text.md")
+        if not has_script:
+            ext = "." + doc["kind"]
+            name = "page.html" if ext in {".html", ".htm"} else f"original{ext}"
+            if not api.fetch(f"docs/{doc_id}/{name}", folder / name):
+                raise ValueError("the original isn't stored any more; delete it and add it again")
+            write_script(api, doc, folder)
+        render(api, doc, folder)
 
 
-def render(api, doc_id):
-    folder = LIBRARY / doc_id
-    doc = json.loads((folder / "doc.json").read_text())
+def render(api, doc, folder):
     chapters = parse_script((folder / "text.md").read_text())
     words = sum(len(p.split()) for ch in chapters for p in ch["paragraphs"])
-    log(f"  {words:,} words, {len(chapters)} chapters, voice {VOICE}")
+    log(f"{doc['title']}: {words:,} words, {len(chapters)} chapters, voice {VOICE}")
     if not doc.get("audioKey"):
         doc.update(status="processing", error=None)
         api.upsert(doc)
 
     def report(fraction, seconds_left):
         try:
-            api.progress(doc_id, fraction, seconds_left)
+            api.progress(doc["id"], fraction, seconds_left)
         except requests.RequestException as e:
             log(f"  couldn't report progress: {e}")
 
-    audio = folder / "audio.mp3"
-    duration, marks = render_audio(chapters, audio, doc["title"], report)
+    report(0, None)
+    duration, marks, remove_parts = render_audio(api, doc["id"], chapters, folder / "audio.mp3", doc["title"], report)
     upload_audio(api, folder, doc, duration, marks, words)
-
-
-def publish(api, doc_id):
-    from mutagen.id3 import ID3
-    from mutagen.mp3 import MP3
-
-    folder = LIBRARY / doc_id
-    doc = json.loads((folder / "doc.json").read_text())
-    chapters = parse_script((folder / "text.md").read_text())
-    words = sum(len(p.split()) for ch in chapters for p in ch["paragraphs"])
-    audio = folder / "audio.mp3"
-    frames = sorted(ID3(audio).getall("CHAP"), key=lambda f: f.start_time)
-    marks = [{"title": f.sub_frames["TIT2"].text[0], "start": round(f.start_time / 1000, 2)} for f in frames]
-    log(f"{doc['title']}: uploading the existing audio")
-    upload_audio(api, folder, doc, MP3(audio).info.length, marks, words)
+    remove_parts()
 
 
 def upload_audio(api, folder, doc, duration, marks, words):
@@ -618,6 +676,7 @@ def upload_audio(api, folder, doc, duration, marks, words):
     version = secrets.token_hex(3)
     doc.update(
         status="ready",
+        error=None,
         audioKey=f"docs/{doc_id}/audio-{version}.mp3",
         audioBytes=audio.stat().st_size,
         duration=round(duration, 1),
@@ -628,151 +687,19 @@ def upload_audio(api, folder, doc, duration, marks, words):
     )
     api.upload(doc["audioKey"], audio, "audio/mpeg")
     api.upsert(doc)
-    (folder / "doc.json").write_text(json.dumps(doc, indent=2))
     log(f"  ready: {duration / 60:.1f} min, {audio.stat().st_size / 1e6:.1f} MB")
-
-
-def resolve_feed_url(url):
-    handle = re.fullmatch(r"https://substack\.com/@([\w-]+)", url)
-    if not handle:
-        return url
-    r = requests.get(f"https://substack.com/api/v1/user/{handle.group(1)}/public_profile", headers={"User-Agent": USER_AGENT}, timeout=30)
-    if r.status_code == 404:
-        raise ValueError("there's no Substack profile with that handle")
-    r.raise_for_status()
-    publication = r.json().get("primaryPublication")
-    if not publication:
-        raise ValueError("that profile has no newsletter of its own; paste the newsletter's link instead")
-    return f"https://{publication.get('custom_domain') or publication['subdomain'] + '.substack.com'}/feed"
-
-
-def read_feed(subscription):
-    from lxml import etree
-
-    r = requests.get(resolve_feed_url(subscription["feedUrl"]), headers={"User-Agent": USER_AGENT}, timeout=60)
-    if r.status_code == 404:
-        raise ValueError("there's no newsletter at this address")
-    r.raise_for_status()
-    try:
-        channel = etree.fromstring(r.content, etree.XMLParser(resolve_entities=False)).find("channel")
-    except etree.XMLSyntaxError:
-        channel = None
-    if channel is None:
-        raise ValueError("this site has no feed to follow")
-
-    posts = []
-    for item in channel.findall("item"):
-        url, published = (item.findtext("link") or "").strip(), item.findtext("pubDate")
-        if not URL.match(url) or not published:
-            continue
-        body = item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded") or ""
-        posts.append({
-            "title": (item.findtext("title") or url).strip(),
-            "url": url,
-            "publishedAt": parsedate_to_datetime(published).astimezone(timezone.utc).isoformat(),
-            "guid": item.findtext("guid") or url,
-            "is_paid": bool(re.search(r">\s*Read more\s*</a>\s*</p>\s*$", body)),
-        })
-    posts.sort(key=lambda p: datetime.fromisoformat(p["publishedAt"]))
-
-    seen = subscription.get("seen") or []
-    followed_at = datetime.fromisoformat(subscription["addedAt"])
-    new = [p for p in posts if datetime.fromisoformat(p["publishedAt"]) > followed_at and p["guid"] not in seen]
-    public = lambda p: {k: p[k] for k in ("title", "url", "publishedAt")}
-    report = {
-        "feedUrl": r.url,
-        "title": (channel.findtext("title") or "").strip() or subscription["title"],
-        "error": None,
-        "latest": public(posts[-1]) if posts else None,
-        "seen": (seen + [p["guid"] for p in new])[-200:],
-        "queue": [public(p) for p in new if not p["is_paid"]],
-    }
-    paid = [p for p in new if p["is_paid"]]
-    if paid:
-        report["skipped"] = public(paid[-1])
-    return report
-
-
-def check_subscriptions(api):
-    for subscription in api.subscriptions():
-        checked_at = subscription.get("checkedAt")
-        if checked_at and time.time() - datetime.fromisoformat(checked_at).timestamp() < FEED_CHECK_SECONDS:
-            continue
-        try:
-            report = read_feed(subscription)
-        except Exception as e:
-            log(f"couldn't check {subscription['title']}: {e}")
-            is_unreachable = isinstance(e, (requests.ConnectionError, requests.Timeout))
-            report = {"error": "couldn't reach this site" if is_unreachable else str(e)}
-        for post in report.get("queue", []):
-            log(f"new post from {report['title']}: {post['title']}")
-        api.report_subscription({"id": subscription["id"], **report})
-
-
-def sync(api):
-    INBOX.mkdir(parents=True, exist_ok=True)
-    FAILED.mkdir(parents=True, exist_ok=True)
-    for path in sorted(INBOX.iterdir()):
-        if path.name.startswith(".") or path.suffix == ".icloud" or not path.is_file():
-            continue
-        try:
-            ingest(api, path, path.name)
-            path.unlink()
-        except Exception as e:
-            log(f"failed: {path.name}: {e}")
-            shutil.move(path, FAILED / path.name)
-            (FAILED / f"{path.name}.error.txt").write_text(f"{e}\n\n{traceback.format_exc()}")
-
-    try:
-        check_subscriptions(api)
-    except requests.RequestException as e:
-        log(f"couldn't check subscriptions: {e}")
-
-    for obj in api.inbox():
-        process_inbox_item(api, obj)
-
-
-def retry(api, doc_id):
-    from mutagen.id3 import ID3, ID3NoHeaderError
-
-    folder = LIBRARY / doc_id
-    if not (folder / "doc.json").exists():
-        raise ValueError("this Mac has no copy of the document; delete it and add it again")
-    doc = json.loads((folder / "doc.json").read_text())
-    if doc["status"] == "ready":
-        log(f"{doc['title']}: already ready, nothing to retry")
-        api.upsert(doc)
-        return
-    audio, script = folder / "audio.mp3", folder / "text.md"
-    try:
-        is_audio_complete = script.exists() and audio.stat().st_mtime > script.stat().st_mtime and bool(ID3(audio).getall("CHAP"))
-    except (FileNotFoundError, ID3NoHeaderError):
-        is_audio_complete = False
-    try:
-        if is_audio_complete:
-            publish(api, doc_id)
-        elif script.exists():
-            log(f"{doc['title']}: rendering again")
-            render(api, doc_id)
-        else:
-            refresh(api, doc_id)
-    except Exception as e:
-        doc.update(status="failed", error=str(e))
-        (folder / "doc.json").write_text(json.dumps(doc, indent=2))
-        api.upsert(doc)
-        raise
 
 
 def process_inbox_item(api, obj):
     key = obj["key"]
+    name = obj.get("fileName") or key.rsplit("/", 1)[-1]
     if obj.get("retry"):
         api.delete(key)
         try:
-            retry(api, obj["retry"])
-        except Exception as e:
-            log(f"retry failed: {obj['retry']}: {e}")
+            reprocess(api, obj["retry"], obj.get("mode") or "retry")
+        except requests.HTTPError as e:
+            log(f"couldn't reprocess {name}: {e}")
         return
-    name = obj.get("fileName") or key.rsplit("/", 1)[-1]
     url = obj.get("url")
     listed = []
 
@@ -780,76 +707,78 @@ def process_inbox_item(api, obj):
         api.delete(key)
         listed.append(True)
 
-    tmp = HOME / "Library/Caches/reading-pipeline/download"
-    tmp.mkdir(parents=True, exist_ok=True)
     try:
         if url and not obj.get("captured"):
             ingest_url(api, url, on_listed)
             return
         if obj.get("captured"):
             name = f"{slugify(name)[:-5]}.html"
-        local = tmp / name
+        local = WORK / "download" / Path(name).name
+        local.parent.mkdir(parents=True, exist_ok=True)
         api.download(key, local)
-        try:
-            ingest(api, local, name, source_url=url, on_listed=on_listed)
-        finally:
-            local.unlink(missing_ok=True)
+        ingest(api, local, name, url, on_listed)
+        local.unlink(missing_ok=True)
     except Exception as e:
         log(f"failed: {name}: {e}")
-        if url and not listed:
-            api.upsert({"id": slugify(name), "title": name, "fileName": name, "kind": "link", "addedAt": now(),
-                        "status": "failed", "error": str(e), "originalKey": "", "sourceUrl": url})
-    finally:
-        if not listed:
-            api.delete(key)
+        if listed:
+            raise
+        api.upsert({"id": slugify(name), "title": name, "fileName": name, "kind": "link" if url else "file", "addedAt": now(),
+                    "status": "failed", "error": str(e), "originalKey": "", "sourceUrl": url})
+        api.delete(key)
+
+
+def work(api):
+    while items := api.inbox():
+        for obj in items:
+            process_inbox_item(api, obj)
+
+
+# ---------- on the Mac ----------
+
+def add_file(api, path):
+    api.enqueue(path.name, path.read_bytes())
+    log(f"sent {path.name}")
+
+
+def sync(api):
+    INBOX.mkdir(parents=True, exist_ok=True)
+    for path in sorted(INBOX.iterdir()):
+        if path.name.startswith(".") or path.suffix == ".icloud" or not path.is_file():
+            continue
+        add_file(api, path)
+        path.unlink()
 
 
 def main():
     parser = argparse.ArgumentParser(prog="reading")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("sync", help="process the iCloud inbox and files uploaded on the site")
-    add = sub.add_parser("add", help="process a local file or a web page now")
-    add.add_argument("file")
-    rend = sub.add_parser("render", help="re-render audio after editing ~/Reading/library/<id>/text.md")
-    rend.add_argument("id")
-    ref = sub.add_parser("refresh", help="extract the text again from the original (losing edits to text.md), then re-render")
-    ref.add_argument("id")
-    pub = sub.add_parser("publish", help="upload ~/Reading/library/<id>/audio.mp3 as it is, after a render whose upload failed")
-    pub.add_argument("id")
-    sub.add_parser("list", help="list local documents")
+    sub.add_parser("work", help="in the container: process everything waiting, then exit")
+    sub.add_parser("sync", help="send files from the iCloud inbox to the site")
+    sub.add_parser("add", help="send a file or a link to the site").add_argument("file")
+    sub.add_parser("text", help="download a document's speech script to edit").add_argument("id")
+    sub.add_parser("render", help="upload the edited speech script and make the audio again").add_argument("id")
+    sub.add_parser("refresh", help="extract the text again from the original (losing edits), then make the audio again").add_argument("id")
     args = parser.parse_args()
+    api = Api()
+    script = LIBRARY / getattr(args, "id", "") / "text.md"
 
-    if args.cmd == "list":
-        for doc_json in sorted(LIBRARY.glob("*/doc.json")):
-            d = json.loads(doc_json.read_text())
-            print(f"{d['id']:<48} {d['status']:<10} {d['title']}")
-        return
-
-    LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with open(LOCK, "w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if args.cmd == "sync":
-                log("another run is in progress")
-                return
-            log("waiting for the current run to finish")
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        api = Api()
-        if args.cmd == "sync":
-            sync(api)
-        elif args.cmd == "add":
-            if URL.match(args.file):
-                ingest_url(api, args.file)
-            else:
-                path = Path(args.file).expanduser().resolve()
-                ingest(api, path, path.name)
-        elif args.cmd == "render":
-            render(api, args.id)
-        elif args.cmd == "refresh":
-            refresh(api, args.id)
-        elif args.cmd == "publish":
-            publish(api, args.id)
+    if args.cmd == "work":
+        work(api)
+    elif args.cmd == "sync":
+        sync(api)
+    elif args.cmd == "add" and URL.match(args.file):
+        api.enqueue(args.file, url=args.file)
+    elif args.cmd == "add":
+        add_file(api, Path(args.file).expanduser())
+    elif args.cmd == "text":
+        script.parent.mkdir(parents=True, exist_ok=True)
+        api.download(f"docs/{args.id}/text.md", script)
+        print(script)
+    elif args.cmd == "render":
+        api.upload(f"docs/{args.id}/text.md", script, CONTENT_TYPES[".md"])
+        api.enqueue(f"Remake audio: {args.id}", retry=args.id, mode="render")
+    elif args.cmd == "refresh":
+        api.enqueue(f"Extract again: {args.id}", retry=args.id, mode="refresh")
 
 
 if __name__ == "__main__":

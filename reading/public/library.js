@@ -49,10 +49,10 @@ function render() {
   renderSubscriptions();
 
   inboxEl.innerHTML = inbox.length
-    ? `<div class="section-label">Waiting for the Mac</div><ul class="docs">${inbox
+    ? `<div class="section-label">Waiting</div><ul class="docs">${inbox
         .map(
           (i) => `<li class="doc"><span class="title" style="font-family:var(--serif);font-size:19px">${esc(i.fileName)}</span>
-            <div class="meta">${i.isRetry ? "Asked" : "Uploaded"} ${dateLabel(i.uploadedAt)} · picked up when the Mac is awake</div>
+            <div class="meta">${i.isRetry ? "Asked" : "Uploaded"} ${dateLabel(i.uploadedAt)} · starts within a couple of minutes</div>
             <div class="side"><button class="quiet" data-cancel="${esc(i.key)}">Cancel</button></div></li>`,
         )
         .join("")}</ul>`
@@ -76,8 +76,8 @@ function render() {
       bits.push(renderingLabel(rendering));
     } else if (stalled) {
       const when = stalled.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-      pill = `<span class="pill failed" title="The Mac may be asleep, or the run stopped">Stalled</span>`;
-      bits.push(`No word from the Mac since ${stalled.toDateString() === new Date().toDateString() ? when : `${dateLabel(stalled.toISOString())} ${when}`}`);
+      pill = `<span class="pill failed" title="The run stopped; it is tried again by itself">Stalled</span>`;
+      bits.push(`No progress since ${stalled.toDateString() === new Date().toDateString() ? when : `${dateLabel(stalled.toISOString())} ${when}`}`);
     } else if (d.status === "processing") pill = `<span class="pill processing">Making audio…</span>`;
     else if (d.status === "failed") pill = `<span class="pill failed" title="${esc(d.error)}">No audio</span>`;
     else if (p?.finishedAt) pill = `<span class="pill done">Finished</span>`;
@@ -117,7 +117,7 @@ function renderSubscriptions() {
   const rows = state.subscriptions.map((s) => {
     const lines = [];
     if (s.error) lines.push(`<span class="pill failed">Can't check</span><span>${esc(s.error)}</span>`);
-    else if (!s.checkedAt) lines.push("<span>Waiting for the Mac to check it</span>");
+    else if (!s.checkedAt) lines.push("<span>Checking it now</span>");
     else if (s.latest) lines.push(`<span>Latest: ${postLink(s.latest)}, ${dateLabel(s.latest.publishedAt)}</span>`);
     else lines.push("<span>No posts yet</span>");
     if (s.skipped) lines.push(`<span>Not read, paid post: ${postLink(s.skipped)}</span>`);
@@ -125,6 +125,13 @@ function renderSubscriptions() {
       ${lines.map((l) => `<div class="meta">${l}</div>`).join("")}
       <div class="side"><button class="quiet" data-unsubscribe="${esc(s.id)}">Unfollow</button></div></li>`;
   });
+  const { substack } = state;
+  document.getElementById("substack-status").textContent = !substack
+    ? "not connected"
+    : substack.expiredAt
+      ? `signed out ${dateLabel(substack.expiredAt)}, connect again`
+      : `connected ${dateLabel(substack.connectedAt)}`;
+  document.getElementById("substack-disconnect").hidden = !substack;
   document.getElementById("subscription-list").innerHTML = rows.length ? `<ul class="docs">${rows.join("")}</ul>` : "";
 }
 
@@ -229,6 +236,22 @@ document.getElementById("subscribe-form").addEventListener("submit", async (e) =
   error.hidden = res.ok;
   if (!res.ok) return (error.textContent = await res.text());
   input.value = "";
+  load();
+});
+
+document.getElementById("substack-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = document.getElementById("substack-session");
+  const error = document.getElementById("substack-error");
+  const res = await fetch("/api/substack", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session: input.value }) });
+  error.hidden = res.ok;
+  if (!res.ok) return (error.textContent = await res.text());
+  input.value = "";
+  load();
+});
+document.getElementById("substack-disconnect").addEventListener("click", async () => {
+  if (!confirm("Disconnect your Substack account? Paid posts will be skipped.")) return;
+  await fetch("/api/substack", { method: "DELETE" });
   load();
 });
 

@@ -7,6 +7,29 @@ routes = [
   { pattern = "reading.jackherizsmith.com/*", zone_name = "jackherizsmith.com" },
 ]
 
+[vars]
+SITE_URL = "https://reading.jackherizsmith.com"
+
+[triggers]
+crons = ["*/2 * * * *"]
+
+[observability]
+enabled = true
+
+[[containers]]
+class_name = "Renderer"
+image = "./pipeline/Dockerfile"
+instance_type = "standard-4"
+max_instances = 1
+
+[[durable_objects.bindings]]
+name = "RENDERER"
+class_name = "Renderer"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Renderer"]
+
 [assets]
 directory = "./public"
 binding = "ASSETS"

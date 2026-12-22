@@ -28,7 +28,7 @@
       <button type="submit">Add link</button>
     </form>
 
-    <div class="drop" id="drop">Drop PDFs, Word documents, web pages or text files here. The Mac turns them into audio within a few minutes.
+    <div class="drop" id="drop">Drop PDFs, Word documents, web pages or text files here. They are turned into audio within a few minutes.
       <button class="quiet" id="bookmark" type="button">Save pages from your browser</button></div>
 
     <div id="inbox"></div>
@@ -59,6 +59,17 @@
     </form>
     <p id="subscribe-error" class="pill failed" role="alert" hidden></p>
     <div id="subscription-list"></div>
+    <details id="substack">
+      <summary>Paid newsletters: <span id="substack-status"></span></summary>
+      <p>Connect your Substack account and posts you pay for are read in full. On a computer, sign in at <a href="https://substack.com" target="_blank" rel="noopener">substack.com</a>, open the browser's developer tools, find Cookies for substack.com (under Application in Chrome, Storage in Safari and Firefox) and copy the value of <strong>substack.sid</strong>.</p>
+      <p>It works like a password for your Substack account. It is stored encrypted and only ever sent to substack.com.</p>
+      <form class="link-form" id="substack-form">
+        <input type="password" id="substack-session" placeholder="substack.sid value" aria-label="substack.sid value" autocomplete="off" required>
+        <button type="submit">Connect</button>
+      </form>
+      <p id="substack-error" class="pill failed" role="alert" hidden></p>
+      <button class="quiet danger" id="substack-disconnect" type="button" hidden>Disconnect</button>
+    </details>
     <div class="row" style="margin:12px 0 0;justify-content:flex-end">
       <button class="quiet" id="close-subscriptions">Close</button>
     </div>
